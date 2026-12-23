@@ -77,6 +77,9 @@ print_info() {
 ask_yes_no() {
     local prompt="$1"
     local reply=""
+    if [[ "${FC_NONINTERACTIVE:-false}" == true ]]; then
+        return 1
+    fi
     if [[ -r /dev/tty ]] && { : < /dev/tty; } 2>/dev/null; then
         read -r -p "  $prompt (y/N): " reply < /dev/tty || reply=""
     else
@@ -321,11 +324,20 @@ swiftbar_plugin_dir() {
     printf '%s' "$dir"
 }
 
+# True when SwiftBar is pointed straight at a checkout's swiftbar/ folder (development setup,
+# see swiftbar/README.md): the plugin files there are the real ones, not copies to clean up.
+plugin_dir_is_checkout() {
+    local dir
+    dir=$(cd -P "$1" 2>/dev/null && pwd -P) || return 1
+    [[ -f "$dir/.swiftbarignore" ]] || [[ -f "$dir/../cleaner.sh" && -f "$dir/../lib.sh" ]]
+}
+
 # Remove copies left by older installers (plain files, per-plugin folders, the helper script
 # that SwiftBar would otherwise run as a separate plugin).
 remove_legacy_swiftbar_files() {
     local swiftbar_dir="$1"
     local name
+    plugin_dir_is_checkout "$swiftbar_dir" && return 0
     for name in "$SWIFTBAR_PLUGIN" "keyboard-lock.py"; do
         if is_our_symlink "$swiftbar_dir/$name"; then
             rm -f "$swiftbar_dir/$name"
@@ -340,17 +352,17 @@ remove_legacy_swiftbar_files() {
     fi
 }
 
-# The plugin runs with `/usr/bin/env python3` and needs Python 3.8+ with ctypes.
+# The plugin runs with `/usr/bin/env python3` and needs Python 3.9+ with ctypes.
 check_swiftbar_python() {
     local plugin_src="$1" py version
     py=$(command -v python3 || true)
     if [[ -z "$py" ]]; then
-        print_error "python3 not found — the SwiftBar plugin needs Python 3.8+"
+        print_error "python3 not found — the SwiftBar plugin needs Python 3.9+"
         print_info "Install it with: xcode-select --install  (or: brew install python)"
         return 1
     fi
-    if ! version=$("$py" -c 'import sys, ctypes; assert sys.version_info >= (3, 8); print("%d.%d" % sys.version_info[:2])' 2>/dev/null); then
-        print_error "$py is not a usable Python 3.8+ — SwiftBar plugin skipped"
+    if ! version=$("$py" -c 'import sys, ctypes; assert sys.version_info >= (3, 9); print("%d.%d" % sys.version_info[:2])' 2>/dev/null); then
+        print_error "$py is not a usable Python 3.9+ — SwiftBar plugin skipped"
         print_info "Install Python with: xcode-select --install  (or: brew install python)"
         return 1
     fi
@@ -383,11 +395,16 @@ install_swiftbar() {
         return
     fi
 
-    check_swiftbar_python "$plugin_src" || return
+    # Not fatal: the rest of the install (cron, summary) still has to run.
+    check_swiftbar_python "$plugin_src" || return 0
 
     local swiftbar_dir
     swiftbar_dir=$(swiftbar_plugin_dir)
     mkdir -p "$swiftbar_dir"
+    if plugin_dir_is_checkout "$swiftbar_dir"; then
+        print_info "SwiftBar runs the plugin straight from $swiftbar_dir — nothing to link"
+        return 0
+    fi
     remove_legacy_swiftbar_files "$swiftbar_dir"
     ln -s "$plugin_src" "$swiftbar_dir/$SWIFTBAR_PLUGIN"
 
@@ -411,7 +428,9 @@ setup_cron() {
         local cron_entry="0 2 * * 0 $BIN_DIR/cleaner.sh --no-notify >> $LOG_DIR/cron.log 2>&1"
 
         # Check if cron entry already exists
-        if crontab -l 2>/dev/null | grep -q "cleaner.sh"; then
+        # Only an active line that runs our cleaner counts (not db-cleaner.sh or a comment).
+        if crontab -l 2>/dev/null | grep -vE '^[[:space:]]*#' \
+            | grep -qE '(\.scripts|fuck-cleanmymac)/[^[:space:]]*cleaner\.sh'; then
             print_warning "Cron job already exists"
         else
             (crontab -l 2>/dev/null || true; echo "$cron_entry") | crontab -
@@ -444,7 +463,10 @@ uninstall() {
     local current_cron
     current_cron=$(crontab -l 2>/dev/null || true)
     if printf '%s\n' "$current_cron" | grep -qE '(cleaner|update|health)\.sh'; then
-        printf '%s\n' "$current_cron" | grep -vE "$BIN_DIR/(cleaner|update|health)\.sh|fuck-cleanmymac/(cleaner|update|health)\.sh" | crontab - 2>/dev/null || true
+        # Lines may spell the folder as an absolute path, ~/.scripts or \$HOME/.scripts.
+        printf '%s\n' "$current_cron" \
+            | grep -vE "($BIN_DIR|~/\.scripts|\\\$HOME/\.scripts|\\\$\{HOME\}/\.scripts)/(cleaner|update|health)\.sh|fuck-cleanmymac/(cleaner|update|health)\.sh" \
+            | crontab - 2>/dev/null || true
         print_info "Removed cron jobs"
     fi
 
@@ -458,7 +480,10 @@ uninstall() {
     # Ask about removing data
     echo ""
     if ask_yes_no "Do you want to remove logs, configuration and the installed copy?"; then
-        rm -rf "$LOG_DIR" "$CONFIG_DIR" "$INSTALL_DIR" "$HOME/.cache/fuck-cleanmymac"
+        # ~/.scripts/logs may hold logs of your other scripts: remove only ours.
+        rm -f "$LOG_DIR"/cleaner_*.log* "$LOG_DIR"/update.log* "$LOG_DIR"/health.log* "$LOG_DIR"/cron.log* 2>/dev/null || true
+        rmdir "$LOG_DIR" 2>/dev/null || true
+        rm -rf "$CONFIG_DIR" "$INSTALL_DIR" "$HOME/.cache/fuck-cleanmymac"
         print_success "Removed all data"
     else
         print_info "Kept logs and configuration"

@@ -22,6 +22,7 @@ import signal
 import subprocess
 import sys
 import time
+import urllib.parse
 from pathlib import Path
 
 CONFIG_DIR = Path.home() / ".config" / "fuck-cleanmymac"
@@ -63,7 +64,25 @@ def _escape_as(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"')
 
 
+def _swiftbar_notify(message: str, title: str) -> bool:
+    """Post through SwiftBar: a notification sent by osascript opens Script Editor when clicked."""
+    try:
+        if subprocess.run(["pgrep", "-xq", "SwiftBar"], capture_output=True, timeout=2, check=False).returncode != 0:
+            return False
+        query = urllib.parse.urlencode(
+            {"plugin": "system-monitor", "title": title, "body": message}, quote_via=urllib.parse.quote
+        )
+        done = subprocess.run(
+            ["/usr/bin/open", "-g", f"swiftbar://notify?{query}"], capture_output=True, timeout=3, check=False
+        )
+        return done.returncode == 0
+    except Exception:
+        return False
+
+
 def notify(message: str, title: str = "Keyboard cleaning mode") -> None:
+    if _swiftbar_notify(message, title):
+        return
     script = f'display notification "{_escape_as(message)}" with title "{_escape_as(title)}"'
     try:
         subprocess.run(["osascript", "-e", script], capture_output=True, timeout=3, check=False)
@@ -131,7 +150,9 @@ def read_state() -> tuple[int, float] | None:
         if PID_FILE.exists():
             PID_FILE.unlink(missing_ok=True)
         return None
-    if not _pid_is_lock_daemon(pid):
+    # The daemon holds LOCK_FILE for its whole life: with the lock free, the PID file is a
+    # leftover (power loss, SIGKILL) and its PID may belong to an unrelated process by now.
+    if not daemon_running() or not _pid_is_lock_daemon(pid):
         PID_FILE.unlink(missing_ok=True)
         return None
     return pid, deadline

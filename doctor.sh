@@ -87,10 +87,10 @@ if [ -z "$PY" ]; then
     fail "python3 is missing (SwiftBar plugin, keyboard lock)" "xcode-select --install  or  brew install python"
 elif [ "$PY" = /usr/bin/python3 ] && ! xcode-select -p >/dev/null 2>&1; then
     fail "/usr/bin/python3 is only a stub until the Command Line Tools are installed" "xcode-select --install"
-elif PY_VER=$("$PY" -c 'import sys, ctypes; assert sys.version_info >= (3, 8); print("%d.%d.%d" % sys.version_info[:3])' 2>/dev/null); then
+elif PY_VER=$("$PY" -c 'import sys, ctypes; assert sys.version_info >= (3, 9); print("%d.%d.%d" % sys.version_info[:3])' 2>/dev/null); then
     pass "Python $PY_VER ($PY)"
 else
-    fail "$PY is older than 3.8 or lacks ctypes" "brew install python"
+    fail "$PY is older than 3.9 or lacks ctypes" "brew install python"
 fi
 
 if fc_has_cmd brew; then
@@ -187,6 +187,8 @@ esac
 # ---------------------------------------------------------------------------
 section "⚙️  Configuration"
 KNOWN_KEYS=" LOG_DIR LOG_RETENTION_DAYS VALIDATE_PATHS TEMP_FILE_AGE_DAYS SHOW_NOTIFICATION VERBOSE_MODE
+ ESTIMATE_CACHE_TTL RECENT_WRITE_GUARD_MIN EXCLUDE_PATHS
+ CLEAN_PROJECT_ARTIFACTS PROJECT_DIRS PROJECT_ARTIFACT_NAMES PROJECT_ARTIFACT_AGE_DAYS PROJECT_SCAN_DEPTH
  CLEAN_SYSTEM_CACHES CLEAN_APP_CACHES CLEAN_PACKAGE_MANAGERS CLEAN_BROWSER_CACHES CLEAN_TRASH CLEAN_TEMP_FILES CLEAN_DOCKER "
 CFG=""
 for f in "$CONFIG_FILE" "$HOME/.scripts/cleaner.conf"; do
@@ -219,10 +221,11 @@ else
         val=$(cfg "$v")
         [ -z "$val" ] && continue
         case "$v" in
+            EXCLUDE_PATHS|PROJECT_DIRS|PROJECT_ARTIFACT_NAMES) continue ;;  # arrays, not single values
             CLEAN_*|SHOW_NOTIFICATION|VERBOSE_MODE|VALIDATE_PATHS)
                 [[ "$val" == true || "$val" == false ]] || fail "$v='$val' must be true or false" ;;
-            LOG_RETENTION_DAYS|TEMP_FILE_AGE_DAYS)
-                [[ "$val" =~ ^[0-9]+$ ]] || fail "$v='$val' must be a number of days" ;;
+            LOG_RETENTION_DAYS|TEMP_FILE_AGE_DAYS|ESTIMATE_CACHE_TTL|RECENT_WRITE_GUARD_MIN|PROJECT_ARTIFACT_AGE_DAYS|PROJECT_SCAN_DEPTH)
+                [[ "$val" =~ ^[0-9]+$ ]] || fail "$v='$val' must be a number" ;;
         esac
     done
     [ "$(cfg VALIDATE_PATHS)" = false ] && fail "VALIDATE_PATHS=false disables the path safety checks" "remove that line"
@@ -274,8 +277,17 @@ if [ -d /Applications/SwiftBar.app ] || [ -d "$HOME/Applications/SwiftBar.app" ]
     PLUGIN_DIR="${PLUGIN_DIR/#\~/$HOME}"
     [ -n "$PLUGIN_DIR" ] || PLUGIN_DIR="$HOME/Library/Application Support/SwiftBar/Plugins"
     PLUGIN="$PLUGIN_DIR/$PLUGIN_NAME"
+    # SwiftBar pointed straight at a checkout's swiftbar/ folder: the files there are the real ones.
+    PLUGIN_DIR_REAL=$(cd -P "$PLUGIN_DIR" 2>/dev/null && pwd -P || true)
+    DEV_PLUGIN_DIR=false
+    if [ -n "$PLUGIN_DIR_REAL" ] && { [ -f "$PLUGIN_DIR_REAL/.swiftbarignore" ] \
+        || { [ -f "$PLUGIN_DIR_REAL/../cleaner.sh" ] && [ -f "$PLUGIN_DIR_REAL/../lib.sh" ]; }; }; then
+        DEV_PLUGIN_DIR=true
+    fi
 
-    if [ -L "$PLUGIN" ] && [ -e "$PLUGIN" ]; then
+    if [ "$DEV_PLUGIN_DIR" = true ] && [ -f "$PLUGIN" ]; then
+        info "SwiftBar runs the plugin straight from a checkout: $(tilde "$PLUGIN_DIR_REAL")"
+    elif [ -L "$PLUGIN" ] && [ -e "$PLUGIN" ]; then
         target=$(readlink "$PLUGIN")
         if [[ "$target" == "$INSTALL_DIR/"* ]]; then
             pass "Plugin linked to the installed copy"
@@ -292,7 +304,7 @@ if [ -d /Applications/SwiftBar.app ] || [ -d "$HOME/Applications/SwiftBar.app" ]
         fail "Plugin not found in $(tilde "$PLUGIN_DIR")" "re-run scripts/install.sh"
     fi
     for junk in keyboard-lock.py README.md; do
-        if [ -e "$PLUGIN_DIR/$junk" ]; then
+        if [ "$DEV_PLUGIN_DIR" != true ] && [ -e "$PLUGIN_DIR/$junk" ]; then
             warn "$(tilde "$PLUGIN_DIR/$junk") will be run by SwiftBar as a plugin" "re-run scripts/install.sh (moves it to ~/.scripts/backups)"
         fi
     done
@@ -326,7 +338,9 @@ fi
 
 # ---------------------------------------------------------------------------
 section "⏰ Schedule"
-CRON=$(crontab -l 2>/dev/null | grep -vE '^[[:space:]]*(#|$)' | grep -E '(cleaner|update|health)\.sh' || true)
+# Only lines that run our scripts: an unrelated "cd /x && ./update.sh" is none of our business.
+CRON_RE="[^[:space:]\"']*(\\.scripts|fuck-cleanmymac)/[^[:space:]\"']*(cleaner|update|health)\\.sh"
+CRON=$(crontab -l 2>/dev/null | grep -vE '^[[:space:]]*(#|$)' | grep -E "$CRON_RE" || true)
 LAUNCHD=$(grep -lE 'cleaner\.sh|update\.sh|health\.sh|fuck-cleanmymac' "$HOME/Library/LaunchAgents/"*.plist 2>/dev/null || true)
 
 if [ -z "$CRON$LAUNCHD" ]; then
@@ -335,8 +349,9 @@ if [ -z "$CRON$LAUNCHD" ]; then
 fi
 while IFS= read -r line; do
     [ -z "$line" ] && continue
-    script=$(printf '%s\n' "$line" | grep -oE '[^[:space:]]*(cleaner|update|health)\.sh' | head -1)
+    script=$(printf '%s\n' "$line" | grep -oE "$CRON_RE" | head -1)
     script_path="${script/#\~/$HOME}"
+    script_path="${script_path//\$\{HOME\}/$HOME}"
     script_path="${script_path//\$HOME/$HOME}"
     if [ -x "$script_path" ]; then
         pass "cron: $(printf '%s' "$line" | awk '{print $1, $2, $3, $4, $5}')  $(tilde "$script_path")"
@@ -412,6 +427,25 @@ if [ -f "$PLAN" ]; then
         fail "Saved cleanup plan is writable by others (mode $perm) — it will be refused" "chmod 600 $(tilde "$PLAN")"
     else
         info "Saved cleanup plan from $(age_text "$(mtime_age "$PLAN")") ago: cleaner.sh --apply"
+    fi
+fi
+if fc_has_cmd tmutil; then
+    snap_out=$(tmutil listlocalsnapshots / 2>/dev/null || true)
+    snap_count=$(printf '%s\n' "$snap_out" | grep -c "com.apple.TimeMachine" || true)
+    if [ "$snap_count" -gt 0 ]; then
+        free_mb=$(fc_disk_free_mb)
+        free_gb=$(( ${free_mb:-0} / 1024 ))
+        if [ "${free_gb:-0}" -ge 1 ]; then free_text="${free_gb} GB"; else free_text="${free_mb:-0} MB"; fi
+        # `tmutil deletelocalsnapshots` takes a snapshot date, not a mount point.
+        snap_date=$(printf '%s\n' "$snap_out" | sed -n 's/.*com\.apple\.TimeMachine\.\([0-9-]*\)\.local.*/\1/p' | head -1)
+        if [ "${free_mb:-0}" -lt 10240 ]; then
+            STATE_ITEMS=$((STATE_ITEMS + 1))
+            warn "$snap_count local Time Machine snapshot(s) with only $free_text free — freed space can stay inside them" \
+                "One: sudo tmutil deletelocalsnapshots ${snap_date:-<date>} — or thin them all: sudo tmutil thinlocalsnapshots / 999999999999 4 (dates: tmutil listlocalsnapshots /)"
+        else
+            # Local snapshots are normal on a Time Machine Mac; only worth a warning when space is tight.
+            info "$snap_count local Time Machine snapshot(s), $free_text free — normal, nothing to do"
+        fi
     fi
 fi
 [ "$STATE_ITEMS" -eq 0 ] && pass "No running jobs, stale locks or saved plans"

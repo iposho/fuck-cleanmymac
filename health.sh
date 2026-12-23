@@ -320,7 +320,7 @@ echo "Total Cores:        $CORES_TOTAL"
 [[ "$CORES_PERF" != "N/A" ]] && echo "  Performance:      $CORES_PERF"
 [[ "$CORES_EFF" != "N/A" ]] && echo "  Efficiency:       $CORES_EFF"
 
-LOAD_AVG=$(uptime 2>/dev/null | awk -F'load averages?: ' '{print $2}' | tr ',' ' ')
+LOAD_AVG=$(LC_ALL=C uptime 2>/dev/null | awk -F'load averages?: ' '{print $2}' | tr ',' ' ')
 read -r LOAD_1 LOAD_5 LOAD_15 _ <<< "$LOAD_AVG"
 LOAD_1=${LOAD_1:-0}
 LOAD_5=${LOAD_5:-0}
@@ -494,5 +494,12 @@ if [ -z "$MESSAGE" ]; then
     MESSAGE="SSD wear: $SSD_MSG | Battery: $BATTERY_MSG | Memory: $PRESSURE_TEXT | CPU: $LOAD_STATUS"
 fi
 
+# A failing disk must not hide behind "SSD wear: 3%" in an unattended run.
+if [ -n "${SMART_STATUS:-}" ] && [ "${SMART_STATUS:-}" != "PASSED" ]; then
+    MESSAGE="⚠️ Disk SMART status: $SMART_STATUS | $MESSAGE"
+elif [ -n "${MEDIA_ERRORS:-}" ] && [ "${MEDIA_ERRORS:-0}" -gt 0 ] 2>/dev/null; then
+    MESSAGE="⚠️ Disk media errors: $MEDIA_ERRORS | $MESSAGE"
+fi
+
 echo "Summary: $MESSAGE"
-[ "${FC_NO_NOTIFY:-false}" = true ] || fc_notify "$TITLE" "$MESSAGE"
+[ "${FC_NO_NOTIFY:-false}" = true ] || fc_notify "$TITLE" "$MESSAGE" "" "$LOG_DIR/health.log"

@@ -1,5 +1,47 @@
 # Changelog
 
+## 2.5.0 (2026-12-23)
+
+### New
+
+- `EXCLUDE_PATHS` in `cleaner.conf`: folders or globs that are never planned or deleted. The cleaner's own state (`~/.cache/fuck-cleanmymac`, `~/.config/fuck-cleanmymac`) is always protected — `~/.cache` is a cleanup target now, so this also prevents a run from deleting its own plan and lock
+- Menu bar: one-click quit for apps that stopped responding (force quit, ⚠️ in the menu bar title) and for the heaviest processes (over 150% CPU or a fifth of the RAM), at the top of the menu
+- Menu bar: process names say what the process is — the app a helper belongs to, the script and project an interpreter runs (`next dev (kuzyak.in) · node`), what a system daemon does (`Spotlight indexing · mds_stores`)
+- `deploy.sh --force` and `--help`
+- Project build output (`CLEAN_PROJECT_ARTIFACTS`): `.next`, `.nuxt`, `.turbo`, `dist`, `coverage`, `storybook-static`, `__pycache__` and similar inside git projects under `PROJECT_DIRS`. A folder is planned only when git ignores it, no tracked file lives in it and nothing in it was written for `PROJECT_ARTIFACT_AGE_DAYS` (default 7). `node_modules` is never searched or removed unless you add it to `PROJECT_ARTIFACT_NAMES`
+- More developer targets: `~/.cache`, Gradle caches, Rust toolchain downloads and temp files, Yarn Berry cache, Xcode SwiftUI previews and per-platform device logs
+
+### Changed
+
+- Cleanup and size estimates are faster: `du` runs in parallel, slow lookups (`brew cleanup -n`, `docker system df`, `yarn`/`pnpm`/`pip`/`uv cache dir`) are started in the background before the walk and cached for `ESTIMATE_CACHE_TTL`, and `--apply` reads the plan once instead of once per target
+- `fc_run_timeout` fallback polls every 0.1 s for the first second and then backs off to 0.5 s: short commands keep their low latency, long ones no longer spawn a sleep process every 100 ms
+- Docker cleanup safeguards: `--volumes` is used only when the *negotiated* API version is 1.42+ (Docker 23), i.e. both the client and the server report it — named volumes stay untouched on older setups
+- Time Machine snapshots: `--scan` reports local APFS snapshots; `doctor.sh` shows them as info and only warns when free space is below 10 GB
+- Summary report: distinguishes the size actually removed (`plan estimate` minus what was kept, or the measured size of the removed items on a plain run) from the APFS free space delta (`df`), and lists the kept size separately
+- Tool output is parsed with `LC_ALL=C`, so brew/docker estimates do not break under a localized locale and sizes print `1.2 GB` instead of `1,2 GB`
+- `brew cleanup` falls back to the cache folder size when the estimate cannot be parsed, instead of reporting `0 KB`
+- The `--apply` summary counts changed items correctly (previously the “outside the folder” count was subtracted twice)
+
+### Fixed
+
+- The quit action re-checks that the PID still belongs to the process shown in the menu (the list can be 15 s old) and refuses PID 0 and 1
+- Keyboard lock: a PID file left behind by a power loss no longer shows the keyboard as locked, and `unlock` no longer signals an unrelated process that inherited the PID; lock notifications go through SwiftBar too
+- Installer: when SwiftBar is pointed straight at a checkout's `swiftbar/` folder, install/uninstall no longer move the real plugin files to backups or delete its README; `doctor.sh` no longer flags that setup
+- Uninstall removes cron lines written as `~/.scripts/…` or `$HOME/.scripts/…` (they survived before and kept calling a missing script), and deletes only its own logs from `~/.scripts/logs` instead of the whole folder
+- `deploy.sh` refuses to run when the installed copy has uncommitted changes or commits of its own (`reset --hard` silently discarded them), when started from the installed copy, or with an unknown option
+- A missing or too old python3 no longer aborts the whole install; the plugin needs Python 3.9+ (3.8 was claimed but could not run it)
+- `doctor.sh` no longer fails on unrelated cron lines such as `cd /x && ./update.sh` or on quoted script paths; the installer no longer takes `db-cleaner.sh` or a commented-out line for an existing schedule
+- `health.sh`: load average is read correctly under comma-decimal locales; a failed SMART status or media errors now lead the summary and the notification
+- `update.sh`: an offline `softwareupdate` (“Can’t connect to the Apple Software Update server”) is a failed check, not “macOS is up to date”
+- Clicking the “cleanup completed” notification opened Script Editor, because the notification was posted by `osascript`. When SwiftBar runs the menu bar plugin, notifications of `cleaner.sh`, `update.sh` and `health.sh` are now posted through SwiftBar and a click opens the report of that run. Without SwiftBar the old `osascript` notification is used
+- pnpm before 12.25 leaves the global virtual store (`<store>/links`) in place once the last project stops using it: `pnpm store prune` prints “No registered project uses the global virtual store”, removes 0 files and keeps gigabytes. The cleaner now empties that folder after the prune, but only when pnpm reported it unused, no registered project, global install or dlx cache links into it and it was not written within `RECENT_WRITE_GUARD_MIN`
+- **Data-loss race:** a folder whose contents were written within `RECENT_WRITE_GUARD_MIN` minutes (default 15) is now kept. Writing into an existing file never changes the folder's own mtime, so the plan's mtime check alone could delete a cache or `/tmp` folder that a running build or editor was still using
+- Plan lines that belong to no target (`I` without a matching `T`) are counted and reported instead of being silently ignored
+- Safety check `..`/symlink bypass: plans naming `/tmp/../etc` passed validation because the path was only resolved when it existed. Paths are now normalized (including the parent of a path that no longer exists) before the HOME/temp check
+- A failed `realpath` (macOS < 12) made every cleanup silently skip as “resolves elsewhere”; the resolved path is now computed once with a portable helper
+- The Time Machine hint suggested `tmutil deletelocalsnapshots /`, which takes a snapshot date, not a mount point; it now shows a real date plus `thinlocalsnapshots` for all snapshots
+
+
 ## 2.4.1 (2026-09-24)
 
 ### Fixed

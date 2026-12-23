@@ -298,7 +298,7 @@ if [ -n "$SYSTEM_UPDATES_RAW" ]; then
         echo "   •${line#*\*}"
     done <<< "$SYSTEM_UPDATES_RAW"
     echo "   Install via System Settings → General → Software Update (or: sudo softwareupdate -ia)"
-elif [ "$CHECK_RC" -eq 0 ] && ! printf '%s' "$SU_ALL" | grep -qiE 'error|cannot|could not|failed|unable'; then
+elif [ "$CHECK_RC" -eq 0 ] && ! printf '%s' "$SU_ALL" | grep -qiE "error|cannot|can.{0,3}t connect|could not|failed|unable"; then
     echo "✅ macOS is up to date"
 else
     check_failed "macOS updates"
@@ -338,7 +338,7 @@ else
     SUBTITLE="System is fully updated"
 fi
 
-[ "${FC_NO_NOTIFY:-false}" = true ] || fc_notify "fuck cleanmymac" "$MSG" "$SUBTITLE"
+[ "${FC_NO_NOTIFY:-false}" = true ] || fc_notify "fuck cleanmymac" "$MSG" "$SUBTITLE" "$LOG_DIR/update.log"
 
 # Non-zero exit when something could not be checked, so cron/CI can notice.
 [ "$CHECKS_FAILED" -eq 0 ]

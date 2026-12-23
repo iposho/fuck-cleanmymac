@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ctypes
 import datetime
+import fcntl
 import os
 import re
 import shutil
@@ -18,6 +19,7 @@ HOME = Path.home()
 PLUGIN_DIR = Path(__file__).resolve().parent
 LOG_DIR = HOME / ".scripts" / "logs"
 PID_FILE = HOME / ".config" / "fuck-cleanmymac" / "keyboard-lock.pid"
+KEYBOARD_LOCK_FILE = HOME / ".config" / "fuck-cleanmymac" / "keyboard-lock.lock"
 CACHE_DIR = HOME / ".cache" / "fuck-cleanmymac"
 PROCESS_CACHE = CACHE_DIR / "swiftbar-processes.cache"
 CPU_TICKS_CACHE = CACHE_DIR / "swiftbar-cpu.ticks"
@@ -31,6 +33,41 @@ ACCESSIBILITY_URL = "x-apple.systempreferences:com.apple.preference.security?Pri
 LOCK_DURATIONS = ((60, "Lock for 1 minute"), (300, "Lock for 5 minutes"), (0, "Lock until I unlock it"))
 
 GB = 1024**3
+# A process is "heavy" above one and a half cores or a fifth of the RAM (at least 4 GB).
+HEAVY_CPU_PCT = 150.0
+HEAVY_MEM_SHARE = 0.2
+HEAVY_MEM_MIN_MB = 4096.0
+HEAVY_LIMIT = 5
+INTERPRETER_RE = re.compile(r"^(node|python|ruby|java|bun|deno|php|perl|bash|zsh|sh)[\d.]*$", re.IGNORECASE)
+# What the cryptic system names actually do.
+KNOWN_PROCESSES = {
+    "mds": "Spotlight",
+    "mds_stores": "Spotlight indexing",
+    "mdworker": "Spotlight indexing",
+    "mdworker_shared": "Spotlight indexing",
+    "corespotlightd": "Spotlight indexing",
+    "WindowServer": "WindowServer (draws the screen)",
+    "backupd": "Time Machine backup",
+    "photoanalysisd": "Photos library analysis",
+    "photolibraryd": "Photos library",
+    "mediaanalysisd": "Photos and media analysis",
+    "bird": "iCloud Drive sync",
+    "cloudd": "iCloud sync",
+    "fileproviderd": "Cloud files sync",
+    "softwareupdated": "macOS Software Update",
+    "XProtectService": "XProtect malware scan",
+    "syspolicyd": "Gatekeeper checks",
+    "trustd": "Certificate checks",
+    "coreaudiod": "Core Audio",
+    "logd": "System logging",
+    "ReportCrash": "Crash reporter",
+    "com.apple.WebKit.WebContent": "Safari / web view tab",
+    "com.apple.WebKit.GPU": "Safari / web view graphics",
+    "com.apple.WebKit.Networking": "Safari / web view network",
+    "com.apple.Virtualization.VirtualMachine": "Virtual machine",
+    "com.docker.virtualization": "Docker virtual machine",
+    "com.docker.backend": "Docker",
+}
 _libc = ctypes.CDLL(None)
 
 
@@ -190,7 +227,109 @@ def get_cpu_temp() -> float | None:
     return None
 
 
-Process = tuple[str, str, float, float, bool]  # name, pid, cpu %, rss MB, owned by me
+# name, pid, cpu %, rss MB, owned by me, readable label, app is not responding
+Process = tuple[str, str, float, float, bool, str, bool]
+
+
+def app_of(path: str) -> str | None:
+    """Name of the outermost .app bundle an executable lives in."""
+    for part in path.split("/"):
+        if part.endswith(".app"):
+            return part[:-4]
+    return None
+
+
+def describe_script(name: str, args: str) -> str | None:
+    """'node /x/kuzyak.in/node_modules/.bin/next dev' → 'next dev (kuzyak.in)'."""
+    tokens = args.split()[1:]
+    script = None
+    rest: list[str] = []
+    skip = False
+    for i, token in enumerate(tokens):
+        if skip:
+            skip = False
+            continue
+        if token == "-m" and i + 1 < len(tokens):  # python -m module
+            script, rest = tokens[i + 1], tokens[i + 2 :]
+            break
+        if token in ("-r", "--require", "--import", "--loader", "-cp", "-classpath", "-jar"):
+            skip = token != "-jar"
+            continue
+        if token.startswith("-"):
+            continue
+        script, rest = token, tokens[i + 1 :]
+        break
+    if not script:
+        return None
+    parts = [part for part in script.split("/") if part]
+    tool = parts[-1] if parts else script
+    project = None
+    if "node_modules" in parts:
+        index = parts.index("node_modules")
+        project = parts[index - 1] if index > 0 else None
+    elif len(parts) > 1:
+        project = parts[-2]
+    sub = rest[0] if rest and not rest[0].startswith("-") and "/" not in rest[0] else ""
+    text = f"{tool} {sub}".strip()
+    if project and project not in (tool, "bin", "src", "dist", "lib"):
+        text += f" ({project})"
+    return f"{text} · {name}"
+
+
+def describe(name: str, path: str, args: str) -> str:
+    """A label that says what the process is, not just what its binary is called."""
+    if name in KNOWN_PROCESSES:
+        return f"{KNOWN_PROCESSES[name]} · {name}"
+    if INTERPRETER_RE.match(name) and args:
+        described = describe_script(name, args)
+        if described:
+            return described
+    app = app_of(path)
+    if app and app != name:
+        detail = name[len(app) :].strip() if name.startswith(app) else name
+        return f"{app} — {detail}" if detail else app
+    return name
+
+
+def unresponsive_pids(candidates: list[int]) -> set[int]:
+    """Apps the window server marks as not responding (what Activity Monitor shows in red)."""
+    if not candidates:
+        return set()
+
+    class ProcessSerialNumber(ctypes.Structure):
+        _fields_ = [("high", ctypes.c_uint32), ("low", ctypes.c_uint32)]
+
+    try:
+        graphics = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+        services = ctypes.CDLL("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
+        graphics.CGSMainConnectionID.restype = ctypes.c_int
+        graphics.CGSEventIsAppUnresponsive.argtypes = [ctypes.c_int, ctypes.POINTER(ProcessSerialNumber)]
+        graphics.CGSEventIsAppUnresponsive.restype = ctypes.c_bool
+        services.GetProcessForPID.argtypes = [ctypes.c_int, ctypes.POINTER(ProcessSerialNumber)]
+        services.GetProcessForPID.restype = ctypes.c_int
+        connection = graphics.CGSMainConnectionID()
+        hung = set()
+        for pid in candidates:
+            psn = ProcessSerialNumber()
+            if services.GetProcessForPID(pid, ctypes.byref(psn)) != 0:
+                continue
+            if graphics.CGSEventIsAppUnresponsive(connection, ctypes.byref(psn)):
+                hung.add(pid)
+        return hung
+    except Exception:  # private API: any surprise just means "unknown"
+        return set()
+
+
+def heavy_memory_mb() -> float:
+    try:
+        total_mb = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / 1024**2
+    except (ValueError, OSError):
+        total_mb = 0.0
+    return max(HEAVY_MEM_MIN_MB, total_mb * HEAVY_MEM_SHARE)
+
+
+def is_heavy(proc: Process) -> bool:
+    return proc[2] >= HEAVY_CPU_PCT or proc[3] >= heavy_memory_mb()
 
 
 def get_processes() -> list[Process]:
@@ -199,34 +338,65 @@ def get_processes() -> list[Process]:
         try:
             result = []
             for line in PROCESS_CACHE.read_text(encoding="utf-8").splitlines():
-                n, p, c, m, o = line.split("\t")
-                result.append((n, p, float(c), float(m), o == "1"))
+                n, p, c, m, o, label, hung = line.split("\t")
+                result.append((n, p, float(c), float(m), o == "1", label, hung == "1"))
             return result
         except (OSError, ValueError):
             pass
 
     me = os.getuid()
     own_pid = os.getpid()
-    result: list[Process] = []
+    raw: list[tuple[str, str, float, float, bool, str]] = []
+    stopped: set[int] = set()
     try:
-        out = run(["ps", "-Ao", "pid=,uid=,%cpu=,rss=,comm="]).stdout
+        out = run(["ps", "-Ao", "pid=,uid=,%cpu=,rss=,state=,comm="]).stdout
     except Exception:
-        return result
+        return []
     for line in out.splitlines():
-        parts = line.split(None, 4)
-        if len(parts) < 5 or not parts[0].isdigit():
+        parts = line.split(None, 5)
+        if len(parts) < 6 or not parts[0].isdigit():
             continue
-        pid, uid, cpu, rss, comm = parts
+        pid, uid, cpu, rss, state, comm = parts
+        if state.startswith("T"):
+            stopped.add(int(pid))
         name = Path(comm).name
         if int(pid) == own_pid or name in ("kernel_task", "ps"):
             continue
         try:
-            result.append((name, pid, float(cpu.replace(",", ".")), int(rss) / 1024, uid == str(me)))
+            raw.append((name, pid, float(cpu.replace(",", ".")), int(rss) / 1024, uid == str(me), comm))
         except ValueError:
             continue
+
+    # Main executables of my GUI apps: the only processes that can be "not responding".
+    apps = [
+        int(pid)
+        for _, pid, _, _, mine, path in raw
+        if mine and path.count(".app/") == 1 and "/Contents/MacOS/" in path
+    ]
+    # A suspended app (SIGSTOP) cannot answer either, and the window server only notices
+    # once an event is waiting for it.
+    hung = unresponsive_pids(apps) | (stopped & set(apps))
+
+    # Command lines are only worth a second ps call for the processes that get shown.
+    shown = {proc[1] for key in (2, 3) for proc in sorted(raw, key=lambda p: p[key], reverse=True)[:8]}
+    shown.update(str(pid) for pid in hung)
+    args_by_pid: dict[str, str] = {}
+    wanted = [pid for name, pid, *_ in raw if pid in shown and INTERPRETER_RE.match(name)]
+    if wanted:
+        try:
+            for line in run(["ps", "-o", "pid=,args=", "-p", ",".join(wanted)]).stdout.splitlines():
+                pid, _, args = line.strip().partition(" ")
+                args_by_pid[pid] = args.strip()
+        except Exception:
+            pass
+
+    result: list[Process] = []
+    for name, pid, cpu_pct, rss_mb, mine, path in raw:
+        label = describe(name, path, args_by_pid.get(pid, "")) if pid in shown else name
+        result.append((name, pid, cpu_pct, rss_mb, mine, label.replace("\t", " "), int(pid) in hung))
     write_cache(
         PROCESS_CACHE,
-        "\n".join(f"{n}\t{p}\t{c}\t{m:.0f}\t{int(o)}" for n, p, c, m, o in result),
+        "\n".join(f"{n}\t{p}\t{c}\t{m:.0f}\t{int(o)}\t{label}\t{int(h)}" for n, p, c, m, o, label, h in result),
     )
     return result
 
@@ -253,8 +423,26 @@ def last_cleanup_summary(log_path: Path | None) -> str | None:
 # --- keyboard cleaning mode ------------------------------------------------------
 
 
+def keyboard_daemon_running() -> bool:
+    """The lock daemon holds an flock on its lock file for its whole life."""
+    try:
+        fd = os.open(KEYBOARD_LOCK_FILE, os.O_RDWR)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return True
+    finally:
+        os.close(fd)  # closing also releases our probe lock
+    return False
+
+
 def get_keyboard_lock_state() -> tuple[bool, int | None]:
     """(locked, seconds_left) from keyboard-lock.py's PID file; None = until unlocked manually."""
+    # A PID file left by a power loss can name a PID that now belongs to something else.
+    if not keyboard_daemon_running():
+        return False, None
     try:
         parts = PID_FILE.read_text(encoding="utf-8").split()
         pid = int(parts[0])
@@ -291,15 +479,26 @@ def fmt_countdown(seconds: int) -> str:
 # --- misc --------------------------------------------------------------------------
 
 
-def handle_kill(pid_arg: str) -> None:
-    if not pid_arg.isdigit():
+def handle_kill(pid_arg: str, expected_name: str = "", force: bool = False) -> None:
+    """Quit one process: SIGTERM, then SIGKILL after 1.5 s (at once with force)."""
+    if not pid_arg.isdigit() or int(pid_arg) <= 1:
         sys.exit(1)
     pid = int(pid_arg)
+    # The menu can be up to PROCESS_CACHE_TTL old: make sure the PID still is that process.
+    if expected_name:
+        try:
+            comm = run(["ps", "-p", str(pid), "-o", "comm="]).stdout.strip()
+        except Exception:
+            sys.exit(1)
+        if Path(comm).name != expected_name:
+            PROCESS_CACHE.unlink(missing_ok=True)
+            sys.exit(1)
     try:
-        os.kill(pid, signal.SIGTERM)  # let the app shut down cleanly first
-        for _ in range(15):
-            time.sleep(0.1)
-            os.kill(pid, 0)
+        if not force:
+            os.kill(pid, signal.SIGTERM)  # let the app shut down cleanly first
+            for _ in range(15):
+                time.sleep(0.1)
+                os.kill(pid, 0)
         os.kill(pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
@@ -361,24 +560,62 @@ def fmt_gb(value: float) -> str:
 # --- render --------------------------------------------------------------------
 
 
+def kill_action(script_path: Path, proc: Process, force: bool = False) -> str:
+    name, pid = proc[0], proc[1]
+    extra = " param4=force" if force else ""
+    return (
+        f"bash={quote(script_path)} param1=kill param2={pid} param3={quote(name)}{extra} "
+        "terminal=false refresh=true"
+    )
+
+
+def usage(proc: Process) -> str:
+    return f"CPU {proc[2]:.0f}%, {fmt_mb(proc[3])}"
+
+
+def print_attention(processes: list[Process], script_path: Path) -> bool:
+    """One-click quits for apps that hang and for the heaviest processes. True if any hang."""
+    mine = [proc for proc in processes if proc[4]]
+    hung = [proc for proc in mine if proc[6]]
+    heavy = [proc for proc in top(mine, 2, len(mine)) if is_heavy(proc) and not proc[6]][:HEAVY_LIMIT]
+    if hung:
+        print("⚠️ Not responding — click to force quit | color=gray size=11")
+        for proc in hung:
+            print(
+                f"Force quit {escape_title(proc[5])} — {usage(proc)} | color=red "
+                f"{kill_action(script_path, proc, force=True)} tooltip={quote(f'PID {proc[1]}, killed at once')}"
+            )
+    if heavy:
+        print("🔥 Heavy right now — click to quit | color=gray size=11")
+        for proc in heavy:
+            print(
+                f"Quit {escape_title(proc[5])} — {usage(proc)} | "
+                f"{kill_action(script_path, proc)} tooltip={quote(f'PID {proc[1]}, asked to quit, killed after 1.5 s')}"
+            )
+    if hung or heavy:
+        print("---")
+    return bool(hung)
+
+
 def print_process_menu(title: str, processes: list[Process], script_path: Path, by_memory: bool) -> None:
     print(title)
-    print("--Click a process to quit it (SIGTERM, then SIGKILL after 1.5 s) | color=gray size=11")
-    for name, pid, cpu_pct, rss_mb, mine in processes:
+    print("--Click a process to quit it (asked to quit, killed after 1.5 s) | color=gray size=11")
+    for proc in processes:
+        _, pid, cpu_pct, rss_mb, mine, text, hung = proc
         value = fmt_mb(rss_mb) if by_memory else f"{cpu_pct:.0f}%"
-        label = escape_title(f"{value:>7}  {name}")
+        label = escape_title(f"{value:>7}  {text}" + ("  (not responding)" if hung else ""))
         if mine:
             print(
-                f"--{label} | font=Menlo size=12 bash={quote(script_path)} "
-                f"param1=kill param2={pid} terminal=false refresh=true tooltip=PID {pid}"
+                f"--{label} | font=Menlo size=12 {kill_action(script_path, proc, force=hung)} "
+                f"tooltip={quote(f'PID {pid}')}"
             )
         else:
-            print(f"--{label} | font=Menlo size=12 color=gray tooltip=System process, PID {pid}")
+            print(f"--{label} | font=Menlo size=12 color=gray tooltip={quote(f'System process, PID {pid}')}")
 
 
 def main() -> None:
     if len(sys.argv) > 2 and sys.argv[1] == "kill":
-        handle_kill(sys.argv[2])
+        handle_kill(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "", "force" in sys.argv[4:])
 
     scripts_dir = resolve_scripts_dir(PLUGIN_DIR)
     lock_script = first_existing(
@@ -393,7 +630,12 @@ def main() -> None:
     free_disk, _ = get_disk()
     temp = get_cpu_temp()
 
+    processes = get_processes()
+    script_path = Path(sys.argv[0]).resolve()
+
     parts: list[str] = []
+    if any(proc[6] and proc[4] for proc in processes):
+        parts.append("⚠️")
     if keyboard_locked:
         parts.append("⌨️🔒" + (f" {fmt_countdown(lock_left)}" if lock_left is not None else ""))
     parts.append(f"{cpu:.0f}%")
@@ -413,6 +655,8 @@ def main() -> None:
         )
         print("or press ⌘⌃⌥K on the keyboard | color=gray size=11")
         print("---")
+
+    print_attention(processes, script_path)
 
     cleaner = scripts_dir / "cleaner.sh"
     cleaner_log, cleaner_mtime = latest(list(LOG_DIR.glob("cleaner_*.log")) if LOG_DIR.is_dir() else [])
@@ -460,9 +704,7 @@ def main() -> None:
         print("⌨️ Keyboard Cleaning Mode (keyboard-lock.py not found) | color=gray")
     print("---")
 
-    processes = get_processes()
     if processes:
-        script_path = Path(sys.argv[0]).resolve()
         print_process_menu("⚔️ Top CPU", top(processes, 2), script_path, by_memory=False)
         print_process_menu("🧠 Top Memory", top(processes, 3), script_path, by_memory=True)
 

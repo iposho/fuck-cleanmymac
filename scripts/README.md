@@ -46,7 +46,7 @@ The installer reads prompts from the terminal, so `curl … | bash` works; witho
 
 **Existing files are never deleted.** Symlinks created by a previous install are replaced; anything else in the way (an old copy of `cleaner.sh`, a plugin folder, your own file with the same name) is moved to `~/.scripts/backups/<timestamp>/`. The uninstaller removes only its own symlinks and cron jobs.
 
-Before linking the SwiftBar plugin the installer checks for Python 3.8+ and runs the plugin once; a failure is shown instead of a silently empty menu bar. The installed copy is set to `core.fileMode=false`, so `chmod` never turns into a local change that blocks updates.
+Before linking the SwiftBar plugin the installer checks for Python 3.9+ and runs the plugin once; a failure is shown instead of a silently empty menu bar. The installed copy is set to `core.fileMode=false`, so `chmod` never turns into a local change that blocks updates.
 
 Environment variables:
 - `SWIFTBAR_PLUGIN_DIR` — install the plugin into a different folder

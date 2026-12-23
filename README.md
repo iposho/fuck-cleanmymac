@@ -11,7 +11,8 @@ A comprehensive macOS system cleaner and health monitor toolkit designed to safe
 - **Scan** (`--scan`, alias `--dry-run`) - size of every category, the exact folders, item counts, why each is safe to remove, and what was skipped and why
 - **Plan → apply** (`--plan`, `--apply`) - save the list of files to remove, review it, then execute exactly that plan; paths are re-validated and anything changed since the plan is kept
 - **Docker cleanup** - removes unused containers, images, build cache and anonymous volumes (named volumes are kept)
-- **Package manager caches** - cleans npm, yarn, pnpm, bun, Homebrew, pip, cargo, Xcode DerivedData
+- **Package manager caches** - cleans npm, yarn, pnpm, bun, Homebrew, pip, cargo, `~/.cache`, Gradle, Rust downloads, Xcode DerivedData, SwiftUI previews
+- **Project build output** - `.next`, `.nuxt`, `.turbo`, `dist`, `coverage`, `storybook-static`, `__pycache__` and similar inside your git projects, only when git ignores the folder, no tracked file lives in it and it was not written for 7 days
 - **Application caches** - Cursor, VS Code, Windsurf, Slack, Notion, Discord, Figma, Telegram media, Spotify, JetBrains, Zed
 - **Browser caches** - every profile of Chrome, Arc, Brave, Edge + Firefox (cookies and history are kept)
 - **System maintenance** - cleans user caches, logs, trash and stale temp files
@@ -42,7 +43,7 @@ A comprehensive macOS system cleaner and health monitor toolkit designed to safe
 - **Honest summary** - re-checks what is still outdated after upgrading; a source that could not be checked is reported as "could not check" with the reason in the log (never as "up to date"), and the script exits non-zero
 
 ### 🩹 **Doctor (`doctor.sh`)**
-- **Dependencies** - git, Python 3.8+ for SwiftBar, Homebrew, smartctl, mas; which npm scheduled runs will use
+- **Dependencies** - git, Python 3.9+ for SwiftBar, Homebrew, smartctl, mas; which npm scheduled runs will use
 - **Installation** - installed copy, local changes that would block updates, available updates (`--online`), command symlinks, PATH
 - **Configuration** - syntax, unknown settings (typos), invalid values, disabled categories
 - **Permissions** - writable log/state folders, Trash access (Full Disk Access), Accessibility for SwiftBar
@@ -55,7 +56,8 @@ A comprehensive macOS system cleaner and health monitor toolkit designed to safe
 - Real-time CPU, RAM and free disk in the menu bar
 - Clean Up (Clean Now, Scan, Create / Review / Apply Plan, last-run summary), Update, Health Report, Check Setup
 - **Keyboard Cleaning Mode** - block the keyboard (1 min, 5 min or until you unlock it) to wipe it
-- Top CPU / Top Memory processes with a quit action, logs, handy tools
+- One-click quit for apps that stopped responding and for the heaviest processes (over 150% CPU, or a fifth of the RAM), right at the top of the menu; ⚠️ in the menu bar while an app hangs
+- Top CPU / Top Memory processes with a quit action and readable names (`next dev (kuzyak.in) · node`, `Spotlight indexing · mds_stores`), logs, handy tools
 - Lightweight: reads CPU/RAM directly from the kernel (~40 ms per refresh)
 
 **[📊 Detailed SwiftBar Guide](swiftbar/README.md)**
@@ -251,11 +253,19 @@ Edit the config file to customize:
 - **LOG_RETENTION_DAYS** - auto-delete logs older than N days (default: 90)
 - **CLEAN_SYSTEM_CACHES** - user caches in `~/Library/Caches` (default: true)
 - **CLEAN_APP_CACHES** - Electron apps/editors, Telegram media, Spotify, JetBrains (default: true)
-- **CLEAN_PACKAGE_MANAGERS** - npm, yarn, pnpm, bun, Homebrew, pip, cargo, Xcode (default: true)
+- **CLEAN_PACKAGE_MANAGERS** - npm, yarn, pnpm, bun, Homebrew, pip, cargo, `~/.cache`, Gradle, Rust, Xcode (default: true)
+- **CLEAN_PROJECT_ARTIFACTS** - build output inside git projects: git-ignored folders with no tracked files (default: true)
+- **PROJECT_ARTIFACT_AGE_DAYS** - days a build folder must be untouched before it is removed (default: 7, 0 = any age)
+- **PROJECT_DIRS** - where to look for projects (default: `~/Desktop`, `~/Projects`, `~/Developer`, `~/dev`, `~/code`, `~/src`, `~/work`, `~/Sites`, `~/Documents/GitHub`)
+- **PROJECT_ARTIFACT_NAMES** - folder names that count as build output; add `node_modules` to drop dependencies of idle projects (default: `.next .nuxt .turbo .svelte-kit .parcel-cache .angular dist coverage storybook-static __pycache__ .pytest_cache .mypy_cache .ruff_cache`)
+- **PROJECT_SCAN_DEPTH** - how deep below `PROJECT_DIRS` to look (default: 6)
 - **CLEAN_BROWSER_CACHES** - Chrome, Arc, Brave, Edge, Firefox caches (default: true)
 - **CLEAN_TRASH** - empty Trash (default: true)
 - **CLEAN_TEMP_FILES** - stale entries in `/tmp`, `/var/tmp` (default: true)
 - **TEMP_FILE_AGE_DAYS** - minimum age of temp entries to delete (default: 2)
+- **EXCLUDE_PATHS** - folders or globs that must never be cleaned, e.g. `("$HOME/.cache/huggingface")` (default: empty)
+- **ESTIMATE_CACHE_TTL** - seconds a slow size estimate (brew, docker, node cache dirs) is reused (default: 900, 0 disables)
+- **RECENT_WRITE_GUARD_MIN** - folders whose contents were written this many minutes ago are kept, so running builds/writers are never deleted (default: 15, 0 disables)
 - **CLEAN_DOCKER** - Docker system prune (default: true)
 - **SHOW_NOTIFICATION** - macOS notification after cleanup (default: true)
 
@@ -409,6 +419,7 @@ If you develop locally and have the toolkit installed at `~/.scripts/fuck-cleanm
 ```bash
 ./scripts/deploy.sh          # deploy local commits of `main` (no push, works offline)
 ./scripts/deploy.sh --push   # push to GitHub first, then deploy
+./scripts/deploy.sh --force  # deploy even if the installed copy has local changes (they are lost)
 ```
 
 Only committed changes are deployed. The script then re-runs the installer (`--no-pull --skip-deps --skip-cron`) to refresh the command symlinks and the SwiftBar plugin symlink.

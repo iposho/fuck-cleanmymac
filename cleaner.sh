@@ -15,6 +15,10 @@ unset _src _dir
 source "$SCRIPT_DIR/lib.sh"
 fc_setup_path
 
+# Tool output is parsed (brew's "free approximately X", docker sizes) and numbers are
+# formatted, so ask the tools for English output and a "." decimal separator.
+export LC_ALL=C
+
 # How it works
 #   1. collect: every cleanup target is turned into plan entries
 #        T  a folder whose direct children are removed (+ one I line per child with its mtime)
@@ -34,13 +38,39 @@ LOG_RETENTION_DAYS=90
 VALIDATE_PATHS=true
 TEMP_FILE_AGE_DAYS=2
 
+# A folder whose contents were written this recently is never deleted: a process that is still
+# writing (a build in /tmp, an editor cache) does not change the folder's own mtime, so the
+# plan's mtime check cannot see it. 0 disables the check.
+RECENT_WRITE_GUARD_MIN=15
+
+# Never planned or deleted: exact paths, folders (their contents too) or globs. ~ is expanded.
+# Our own state folders are always protected.
+EXCLUDE_PATHS=()
+
+# Size estimates that need an expensive tool call (brew cleanup -n, docker system df,
+# node/python cache-dir lookups) are cached for this many seconds. 0 disables the cache.
+ESTIMATE_CACHE_TTL=900
+
 CLEAN_SYSTEM_CACHES=true
 CLEAN_APP_CACHES=true
 CLEAN_PACKAGE_MANAGERS=true
+CLEAN_PROJECT_ARTIFACTS=true
 CLEAN_BROWSER_CACHES=true
 CLEAN_TRASH=true
 CLEAN_TEMP_FILES=true
 CLEAN_DOCKER=true
+
+# Build output inside your git projects. A folder is planned only when git ignores it, no
+# tracked file lives in it and nothing in it was written for PROJECT_ARTIFACT_AGE_DAYS
+# (0 = any age; the RECENT_WRITE_GUARD_MIN check still applies).
+# PROJECT_DIRS: where to look for projects; empty = the usual places that exist.
+PROJECT_DIRS=()
+PROJECT_DIRS_DEFAULT=("$HOME/Desktop" "$HOME/Projects" "$HOME/projects" "$HOME/Developer" "$HOME/dev"
+    "$HOME/code" "$HOME/src" "$HOME/work" "$HOME/Sites" "$HOME/Documents/GitHub")
+PROJECT_ARTIFACT_NAMES=(.next .nuxt .turbo .svelte-kit .parcel-cache .angular dist coverage
+    storybook-static __pycache__ .pytest_cache .mypy_cache .ruff_cache)
+PROJECT_ARTIFACT_AGE_DAYS=7
+PROJECT_SCAN_DEPTH=6
 
 MODE=run            # run | scan | plan | apply
 PLAN_ARG=""
@@ -58,6 +88,7 @@ FAIL_COUNT=0
 
 CAT_DOCKER="🐳 Docker"
 CAT_DEV="📦 Developer caches"
+CAT_PROJECTS="🏗  Projects"
 CAT_APPS="🖥  Applications"
 CAT_BROWSERS="🌐 Browsers"
 CAT_SYSTEM="🗑  System"
@@ -233,6 +264,16 @@ du_kb() {
     fi
 }
 
+# Total size of a (non-empty) NUL-separated path list. du runs in parallel: a cache folder
+# with thousands of children (Telegram media, node_modules) is otherwise measured serially.
+du_total_kb() {
+    local jobs
+    jobs=$(sysctl -n hw.ncpu 2>/dev/null)
+    [[ "$jobs" =~ ^[0-9]+$ ]] || jobs=2
+    [ "$jobs" -gt 8 ] && jobs=8
+    xargs -0 -n 32 -P "$jobs" du -sk 2>/dev/null | awk '{s += $1} END {printf "%d", s + 0}'
+}
+
 # ============================================================================
 # PATH VALIDATION
 # ============================================================================
@@ -254,15 +295,48 @@ is_temp_path() {
     return 1
 }
 
+# Resolve symlinks and ".." even for paths that no longer exist, so "/tmp/../etc" can
+# never be mistaken for a path inside a safe root.
+normalize_path() {
+    local path="$1" base parent
+    [ -n "$path" ] || return 1
+    base=$(basename "$path")
+    case "$base" in
+        ""|.|..) return 1 ;;
+    esac
+
+    if [ -e "$path" ] && fc_has_cmd realpath; then
+        realpath "$path" 2>/dev/null && return 0
+        return 1
+    fi
+
+    parent=$(dirname "$path")
+    if [ -e "$parent" ] && fc_has_cmd realpath; then
+        parent=$(realpath "$parent" 2>/dev/null) || return 1
+    else
+        # Parent is gone too: fall back to a lexical resolution.
+        parent=$(cd -P "$parent" 2>/dev/null && pwd -P) || parent=$(dirname "$path")
+    fi
+    [ -n "$parent" ] || return 1
+
+    if [ "$parent" = "/" ]; then
+        printf '/%s' "$base"
+    else
+        printf '%s/%s' "${parent%/}" "$base"
+    fi
+}
+
 # Allow removals only strictly inside the user home or the temp directories.
 validate_path() {
     local raw="$1"
     [ -z "$raw" ] && return 1
 
-    local expanded="${raw/#\~/$HOME}"
-    if [ -e "$expanded" ] && fc_has_cmd realpath; then
-        expanded=$(realpath "$expanded" 2>/dev/null || printf '%s' "$expanded")
-    fi
+    local expanded
+    expanded=$(expand_path "$raw")
+    expanded=$(normalize_path "$expanded") || {
+        debug_log "Path rejected (cannot be resolved): $raw"
+        return 1
+    }
     expanded="${expanded%/}"
 
     if is_temp_path "$expanded"; then
@@ -291,6 +365,61 @@ validate_path() {
 
     debug_log "Path rejected (not inside HOME or temp folders): $expanded"
     return 1
+}
+
+# Protected paths: the user's EXCLUDE_PATHS plus our own state folders.
+EXCLUDE_RESOLVED=()
+
+# Resolve the HOME prefix and symlinks of an exclusion pattern (globs are kept as written).
+normalize_pattern() {
+    local pattern="$1"
+    case "$pattern" in
+        *[*?[]*)
+            case "$pattern" in
+                "$HOME"/*) printf '%s/%s' "$HOME_REAL" "${pattern#"$HOME"/}" ;;
+                *) printf '%s' "$pattern" ;;
+            esac
+            ;;
+        *)
+            normalize_path "$pattern" 2>/dev/null || printf '%s' "$pattern"
+            ;;
+    esac
+}
+
+build_excludes() {
+    EXCLUDE_RESOLVED=("$(normalize_pattern "$FC_STATE_DIR")" "$(normalize_pattern "$HOME/.config/fuck-cleanmymac")")
+    if [ "${#EXCLUDE_PATHS[@]}" -gt 0 ]; then
+        local pattern
+        for pattern in "${EXCLUDE_PATHS[@]}"; do
+            [ -n "$pattern" ] || continue
+            EXCLUDE_RESOLVED+=("$(normalize_pattern "$(expand_path "$pattern")")")
+        done
+    fi
+    return 0
+}
+
+# Exact path, anything below it, or a glob.
+is_excluded_path() {
+    local path="$1" pattern
+    if [ "${#EXCLUDE_RESOLVED[@]}" -gt 0 ]; then
+        for pattern in "${EXCLUDE_RESOLVED[@]}"; do
+            # shellcheck disable=SC2254  # the pattern is a glob on purpose
+            case "$path" in
+                $pattern|$pattern/*) return 0 ;;
+            esac
+        done
+    fi
+    return 1
+}
+
+# stdin/stdout filter over "mtime<TAB>path" lines.
+filter_excluded() {
+    local mtime path
+    while IFS=$'\t' read -r mtime path; do
+        [ -n "$path" ] || continue
+        is_excluded_path "$path" && continue
+        printf '%s\t%s\n' "$mtime" "$path"
+    done
 }
 
 # ============================================================================
@@ -411,21 +540,26 @@ add_dir_target() {
         add_skip "$label: $(tilde "$expanded") is not a regular folder"
         return 0
     fi
-    real=$(realpath "$expanded" 2>/dev/null || printf '%s' "$expanded")
+    real=$(normalize_path "$expanded" 2>/dev/null || printf '%s' "$expanded")
+    if is_excluded_path "$real"; then
+        debug_log "$label: $(tilde "$real") is excluded"
+        return 0
+    fi
 
     # "mtime<TAB>path" per direct child; names with newlines are dropped (never deleted).
     listing=$(find "$real" -mindepth 1 -maxdepth 1 "$@" -exec stat -f '%m%t%N' {} + 2>/dev/null \
         | awk -F'\t' -v d="$real/" 'NF == 2 && index($2, d) == 1 && substr($2, length(d) + 1) !~ /\//')
+    listing=$(printf '%s\n' "$listing" | filter_excluded)
     if [ -z "$listing" ]; then
         debug_log "$label: nothing to clean in $(tilde "$real")"
         return 0
     fi
-    count=$(printf '%s\n' "$listing" | wc -l | tr -d ' ')
+    count=$(printf '%s\n' "$listing" | wc -l)
+    count=${count// /}
     LAST_COUNT=$count
 
     if [ "$COLLECT_SIZES" = true ]; then
-        size_kb=$(printf '%s\n' "$listing" | cut -f2- | tr '\n' '\0' \
-            | xargs -0 du -sk 2>/dev/null | awk '{s += $1} END {printf "%d", s}')
+        size_kb=$(printf '%s\n' "$listing" | cut -f2- | tr '\n' '\0' | du_total_kb)
     fi
 
     TARGET_SEQ=$((TARGET_SEQ + 1))
@@ -455,12 +589,100 @@ cmd_available() {
     esac
 }
 
+docker_has_safe_volumes() {
+    # `--volumes` only prunes anonymous volumes since API 1.42 (Docker 23). The API version in
+    # effect is min(client, server), so both sides have to be new enough.
+    local versions client server
+    versions=$(docker version --format '{{.Client.APIVersion}} {{.Server.APIVersion}}' 2>/dev/null) || return 1
+    client="${versions%% *}"
+    server="${versions##* }"
+    api_minor_at_least "$client" 42 && api_minor_at_least "$server" 42
+}
+
+# api_minor_at_least <1.NN[.x]> <NN>
+api_minor_at_least() {
+    local ver="$1" minor
+    case "$ver" in
+        1.*) minor="${ver#1.}"; minor="${minor%%.*}" ;;
+        *) return 1 ;;
+    esac
+    [[ "$minor" =~ ^[0-9]+$ ]] && [ "$minor" -ge "${2:-0}" ]
+}
+
+# True when anything that pnpm installs into still links into <store>/links.
+pnpm_links_in_use() {
+    local store="$1" marker entry target hit roots=()
+    # Links can be relative, so match the tail of the store path instead of its absolute form.
+    marker="$(basename "$(dirname "$store")")/$(basename "$store")/links/"
+    for entry in "$store"/projects/*; do
+        [ -L "$entry" ] || continue
+        target=$(cd -P "$entry" 2>/dev/null && pwd -P) || continue
+        roots+=("$target")
+    done
+    for entry in "$HOME/Library/pnpm/global" "$HOME/.local/share/pnpm/global" \
+        "$HOME/Library/Caches/pnpm" "$HOME/.cache/pnpm"; do
+        [ -d "$entry" ] && roots+=("$entry")
+    done
+    [ "${#roots[@]}" -gt 0 ] || return 1
+    hit=$(find "${roots[@]}" -name .git -prune -o -type l -exec stat -f '%Y' {} + 2>/dev/null \
+        | grep -m1 -F -- "$marker")
+    [ -n "$hit" ]
+}
+
+# pnpm before 12.25 never empties the global virtual store (<store>/links) once the last
+# project stops using it: prune prints "No registered project uses the global virtual store"
+# and removes nothing, while the folder keeps gigabytes. Remove it here, but only when pnpm
+# said so itself and no project, global install or dlx cache links into it.
+# A line starting with "NOTE: " is shown next to the target in the report.
+pnpm_sweep_orphan_links() {
+    case "$1" in
+        *"No registered project uses the global virtual store"*) ;;
+        *) return 0 ;;
+    esac
+    local store links real kb
+    store=$(fc_run_timeout 15 pnpm store path 2>/dev/null | grep . | tail -1)
+    [ -n "$store" ] || return 0
+    links="$store/links"
+    [ -d "$links" ] && [ ! -L "$links" ] || return 0
+    [ -n "$(find "$links" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ] || return 0
+    if [ "$VALIDATE_PATHS" = true ] && ! validate_path "$links"; then
+        return 0
+    fi
+    real=$(normalize_path "$links" 2>/dev/null || printf '%s' "$links")
+    is_excluded_path "$real" && return 0
+    if pnpm_links_in_use "$store"; then
+        echo "NOTE: global virtual store is still linked from a project — kept"
+        return 0
+    fi
+    # This runs in the command's subshell: a reference file created here is ours to remove.
+    local own_ref=false hot=""
+    [ -z "$HOT_REF" ] && own_ref=true
+    if hot_reference_ready; then
+        hot=$(find "$real" -newer "$HOT_REF" -print -quit 2>/dev/null)
+        [ "$own_ref" = true ] && rm -f "$HOT_REF"
+    fi
+    if [ -n "$hot" ]; then
+        echo "NOTE: global virtual store was written in the last $RECENT_WRITE_GUARD_MIN min — kept"
+        return 0
+    fi
+    kb=$(du_kb "$real")
+    find "$real" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null
+    echo "NOTE: removed the unused global virtual store, $(fmt_kb "$kb")"
+    return 0
+}
+
 cmd_text() {
     case "$1" in
-        docker_prune) echo "docker system prune -af --volumes; docker builder prune -af" ;;
+        docker_prune)
+            if docker_has_safe_volumes; then
+                echo "docker system prune -af --volumes; docker builder prune -af"
+            else
+                echo "docker system prune -af; docker builder prune -af"
+            fi
+            ;;
         npm_cache) echo "npm cache clean --force" ;;
         yarn_cache) echo "yarn cache clean" ;;
-        pnpm_prune) echo "pnpm store prune" ;;
+        pnpm_prune) echo "pnpm store prune (+ the global virtual store when no project uses it)" ;;
         bun_cache) echo "bun pm cache rm" ;;
         brew_cleanup) echo "brew cleanup -s --prune=all" ;;
         pip_cache) echo "pip3 cache purge" ;;
@@ -472,14 +694,37 @@ cmd_text() {
 run_cmd_id() {
     case "$1" in
         docker_prune)
-            # Named volumes are kept: since Docker 23 --volumes prunes anonymous volumes only.
-            docker system prune -af --volumes && docker builder prune -af ;;
+            # Named volumes are kept: Docker >= 23 --volumes prunes anonymous volumes only.
+            # On older versions (< 23), omit --volumes to prevent deleting named data volumes.
+            local vol_flag=""
+            if docker_has_safe_volumes; then
+                vol_flag="--volumes"
+            fi
+            docker system prune -af $vol_flag && docker builder prune -af ;;
         npm_cache) npm cache clean --force ;;
         yarn_cache) yarn cache clean ;;
-        pnpm_prune) pnpm store prune ;;
+        pnpm_prune)
+            local pnpm_out pnpm_rc
+            pnpm_out=$(pnpm store prune 2>&1)
+            pnpm_rc=$?
+            printf '%s\n' "$pnpm_out"
+            [ "$pnpm_rc" -eq 0 ] || return "$pnpm_rc"
+            pnpm_sweep_orphan_links "$pnpm_out"
+            ;;
         bun_cache) bun pm cache rm ;;
         brew_cleanup) brew cleanup -s --prune=all ;;
-        pip_cache) pip3 cache purge ;;
+        pip_cache)
+            # pip exits 1 with "ERROR: No matching packages" when the cache is already empty.
+            local pip_out pip_rc
+            pip_out=$(pip3 cache purge 2>&1)
+            pip_rc=$?
+            if [ "$pip_rc" -ne 0 ]; then
+                printf '%s\n' "$pip_out" | grep -qi "No matching packages" || {
+                    printf '%s\n' "$pip_out"
+                    return "$pip_rc"
+                }
+            fi
+            ;;
         uv_prune) uv cache prune ;;
         simctl_unavailable) fc_run_timeout 60 xcrun simctl delete unavailable ;;
         *) return 99 ;;
@@ -487,26 +732,164 @@ run_cmd_id() {
 }
 
 # Sets EST_KB (-1 = unknown), EST_DIR (cache folder, for overlap detection), EST_NOTE.
+#
+# Slow lookups are not paid one after another: start_estimates() launches them in the
+# background before the collection walk and estimate_cmd() only collects the result.
+EST_TMP=""
+EST_PIDS=""
+PREWARMED=""
+
+est_cache_file() {
+    printf '%s/estimate-%s' "$FC_STATE_DIR" "$1"
+}
+
+# est_cache_get <id> <ttl> → EST_VAL on a hit
+est_cache_get() {
+    local file age
+    [ "${2:-0}" -gt 0 ] 2>/dev/null || return 1
+    file=$(est_cache_file "$1")
+    [ -s "$file" ] || return 1
+    age=$(( $(date +%s) - $(stat -f %m "$file" 2>/dev/null || echo 0) ))
+    [ "$age" -lt "$2" ] || return 1
+    EST_VAL=$(cat "$file")
+    return 0
+}
+
+est_cache_put() {
+    [ "${ESTIMATE_CACHE_TTL:-0}" -gt 0 ] 2>/dev/null || return 0
+    mkdir -p "$FC_STATE_DIR" 2>/dev/null || return 0
+    printf '%s' "$1" > "$(est_cache_file "$2")" 2>/dev/null || true
+    return 0
+}
+
+# prewarm <id> <timeout-seconds> <command...>
+prewarm() {
+    local id="$1" secs="$2"
+    shift 2
+    [ -n "$EST_TMP" ] || return 0
+    ( fc_run_timeout "$secs" "$@" > "$EST_TMP/$id" 2>/dev/null ) &
+    EST_PIDS="${EST_PIDS}${id}:$! "
+    return 0
+}
+
+# Wait (once) for a prewarmed command and put its output in PREWARMED.
+prewarm_output() {
+    local id="$1" entry pid
+    PREWARMED=""
+    [ -n "$EST_TMP" ] && [ -f "$EST_TMP/$id" ] || return 1
+    for entry in $EST_PIDS; do
+        [ "${entry%%:*}" = "$id" ] || continue
+        pid="${entry#*:}"
+        wait "$pid" 2>/dev/null || true
+        EST_PIDS="${EST_PIDS/ $entry / }"
+        break
+    done
+    PREWARMED=$(cat "$EST_TMP/$id" 2>/dev/null)
+    return 0
+}
+
+start_estimates() {
+    [ "$COLLECT_SIZES" = true ] || return 0
+    mkdir -p "$FC_STATE_DIR" 2>/dev/null || return 0
+    EST_TMP=$(mktemp -d "$FC_STATE_DIR/est.XXXXXX" 2>/dev/null) || { EST_TMP=""; return 0; }
+    EST_PIDS=""
+
+    # A cached estimate needs no tool call at all — do not even start it.
+    if [ "$CLEAN_DOCKER" = true ] && fc_has_cmd docker \
+        && ! est_cache_get docker_size "$ESTIMATE_CACHE_TTL"; then
+        prewarm docker_df 20 docker system df --format '{{.Reclaimable}}'
+    fi
+    if [ "$CLEAN_PACKAGE_MANAGERS" = true ]; then
+        if fc_has_cmd brew && ! est_cache_get brew_size "$ESTIMATE_CACHE_TTL"; then
+            prewarm brew_cleanup 120 brew cleanup -n -s --prune=all
+        fi
+        if fc_has_cmd yarn && ! est_cache_get yarn_cache_dir "$ESTIMATE_CACHE_TTL"; then
+            prewarm yarn_cache_dir 10 yarn cache dir
+        fi
+        if fc_has_cmd pnpm && ! est_cache_get pnpm_store "$ESTIMATE_CACHE_TTL"; then
+            prewarm pnpm_store 15 pnpm store path
+        fi
+        if fc_has_cmd pip3 && ! est_cache_get pip_cache_dir "$ESTIMATE_CACHE_TTL"; then
+            prewarm pip_cache_dir 15 pip3 cache dir
+        fi
+        if fc_has_cmd uv && ! est_cache_get uv_cache_dir "$ESTIMATE_CACHE_TTL"; then
+            prewarm uv_cache_dir 15 uv cache dir
+        fi
+    fi
+    return 0
+}
+
+stop_estimates() {
+    local entry
+    for entry in $EST_PIDS; do
+        wait "${entry#*:}" 2>/dev/null || true
+    done
+    EST_PIDS=""
+    [ -n "$EST_TMP" ] && rm -rf "$EST_TMP" 2>/dev/null
+    EST_TMP=""
+    return 0
+}
+
+# Size from a cached estimate or from the prewarmed output of `docker system df`.
+est_docker_size() {
+    if est_cache_get docker_size "$ESTIMATE_CACHE_TTL"; then
+        EST_KB="$EST_VAL"
+        return 0
+    fi
+    if prewarm_output docker_df; then
+        EST_KB=$(printf '%s' "$PREWARMED" | sed 's/ *(.*//' | human_to_kb)
+        [ "${EST_KB:-0}" -gt 0 ] && est_cache_put "$EST_KB" docker_size
+    fi
+    return 0
+}
+
+# Size from a cached estimate or from the prewarmed output of `brew cleanup -n`.
+est_brew_size() {
+    if est_cache_get brew_size "$ESTIMATE_CACHE_TTL"; then
+        EST_KB="$EST_VAL"
+        return 0
+    fi
+    if prewarm_output brew_cleanup; then
+        local est
+        est=$(printf '%s' "$PREWARMED" | sed -n 's/.*free approximately \(.*\) of disk space.*/\1/p' | human_to_kb)
+        if [ "${est:-0}" -gt 0 ]; then
+            EST_KB="$est"
+            est_cache_put "$est" brew_size
+        fi
+    fi
+    return 0
+}
+
+# Folder reported by a prewarmed `*-cache dir` style command (sets EST_DIR).
+est_cache_dir() {
+    if est_cache_get "$1" "$ESTIMATE_CACHE_TTL"; then
+        EST_DIR="$EST_VAL"
+        return 0
+    fi
+    EST_DIR=""
+    if prewarm_output "$1"; then
+        EST_DIR=$(printf '%s\n' "$PREWARMED" | grep . | tail -1)
+        [ -n "$EST_DIR" ] && est_cache_put "$EST_DIR" "$1"
+    fi
+    return 0
+}
+
 estimate_cmd() {
     EST_KB=-1
     EST_DIR=""
     EST_NOTE=""
     case "$1" in
-        docker_prune)
-            EST_KB=$(fc_run_timeout 20 docker system df --format '{{.Reclaimable}}' 2>/dev/null \
-                | sed 's/ *(.*//' | human_to_kb)
-            ;;
+        docker_prune) est_docker_size ;;
         npm_cache) EST_DIR="$HOME/.npm/_cacache" ;;
-        yarn_cache) EST_DIR=$(fc_run_timeout 10 yarn cache dir 2>/dev/null | tail -1) ;;
-        pnpm_prune) EST_DIR=$(fc_run_timeout 10 pnpm store path 2>/dev/null | tail -1); EST_NOTE="(at most)" ;;
+        yarn_cache) est_cache_dir yarn_cache_dir ;;
+        pnpm_prune) est_cache_dir pnpm_store; EST_NOTE="(at most)" ;;
         bun_cache) EST_DIR="$HOME/.bun/install/cache" ;;
         brew_cleanup)
             EST_DIR=$(brew --cache 2>/dev/null)
-            EST_KB=$(fc_run_timeout 120 brew cleanup -n -s --prune=all 2>/dev/null \
-                | sed -n 's/.*free approximately \(.*\) of disk space.*/\1/p' | human_to_kb)
+            est_brew_size
             ;;
-        pip_cache) EST_DIR=$(fc_run_timeout 10 pip3 cache dir 2>/dev/null | tail -1) ;;
-        uv_prune) EST_DIR=$(fc_run_timeout 10 uv cache dir 2>/dev/null | tail -1); EST_NOTE="(at most)" ;;
+        pip_cache) est_cache_dir pip_cache_dir ;;
+        uv_prune) est_cache_dir uv_cache_dir; EST_NOTE="(at most)" ;;
     esac
     if [ "$EST_KB" = "-1" ] && [ -n "$EST_DIR" ]; then
         EST_KB=$(du_kb "$EST_DIR")
@@ -538,6 +921,117 @@ add_cmd_target() {
     where="runs: $(cmd_text "$cmd_id")"
     [ -n "${EST_DIR:-}" ] && [ "$COLLECT_SIZES" = true ] && where="$(tilde "$EST_DIR"), $where"
     report_add "$category" "$label" "$kb" 0 "" "$reason" "$note" "$excluded" "$where"
+}
+
+# /usr/bin/git is a stub that opens an "install developer tools" dialog without the CLT.
+git_usable() {
+    local git_bin
+    git_bin=$(command -v git 2>/dev/null) || return 1
+    [ "$git_bin" != /usr/bin/git ] || xcode-select -p >/dev/null 2>&1
+}
+
+# Read-only git query inside a project (fsmonitor could run a configured hook).
+project_git() {
+    local dir="$1"
+    shift
+    GIT_OPTIONAL_LOCKS=0 git -C "$dir" -c core.fsmonitor=false "$@" 2>/dev/null
+}
+
+# Build output inside git projects (.next, dist, coverage, ...). git decides what is safe:
+# the folder must be ignored and hold no tracked file. See PROJECT_* in the configuration.
+collect_project_artifacts() {
+    local label="Build artifacts in projects"
+    if ! git_usable; then
+        add_skip "$label: git is not available (it decides what is safe to remove)"
+        return 0
+    fi
+
+    local roots=() root real name names=()
+    if [ "${#PROJECT_DIRS[@]}" -gt 0 ]; then
+        roots=("${PROJECT_DIRS[@]}")
+    else
+        roots=("${PROJECT_DIRS_DEFAULT[@]}")
+    fi
+    if [ "${#PROJECT_ARTIFACT_NAMES[@]}" -gt 0 ]; then
+        for name in "${PROJECT_ARTIFACT_NAMES[@]}"; do
+            case "$name" in
+                ""|.|..|.git|*/*) continue ;;
+            esac
+            [ "${#names[@]}" -gt 0 ] && names+=(-o)
+            names+=(-name "$name")
+        done
+    fi
+    [ "${#names[@]}" -gt 0 ] || return 0
+
+    # Reference file whose mtime is "now - PROJECT_ARTIFACT_AGE_DAYS".
+    local ref=""
+    if [ "$PROJECT_ARTIFACT_AGE_DAYS" -gt 0 ]; then
+        mkdir -p "$FC_STATE_DIR"
+        ref=$(mktemp "$FC_STATE_DIR/ageref.XXXXXX" 2>/dev/null) || ref=""
+        if [ -z "$ref" ] || ! touch -t "$(date -v-"${PROJECT_ARTIFACT_AGE_DAYS}"d '+%Y%m%d%H%M.%S')" "$ref" 2>/dev/null; then
+            [ -n "$ref" ] && rm -f "$ref"
+            add_skip "$label: cannot check how old the folders are"
+            return 0
+        fi
+    fi
+
+    # Matching folders are not descended into; dependency and VCS folders are never searched.
+    local found=""
+    for root in "${roots[@]}"; do
+        root=$(expand_path "$root")
+        [ -d "$root" ] || continue
+        real=$(normalize_path "$root" 2>/dev/null) || continue
+        found="${found}$(find "$real" -mindepth 1 -maxdepth "$PROJECT_SCAN_DEPTH" \
+            \( -type d \( "${names[@]}" \) -prune -print \) -o \
+            \( \( -name .git -o -name node_modules -o -name Library -o -name .Trash \) -prune \) 2>/dev/null)"$'\n'
+    done
+
+    local art parent base accepted="" n_recent=0 n_kept=0
+    while IFS= read -r art; do
+        [ -n "$art" ] || continue
+        parent="${art%/*}"
+        base="${art##*/}"
+        is_excluded_path "$art" && continue
+        if ! project_git "$parent" rev-parse --is-inside-work-tree >/dev/null; then
+            debug_log "$label: $(tilde "$art") is not inside a git project — kept"
+            n_kept=$((n_kept + 1))
+            continue
+        fi
+        if ! project_git "$parent" check-ignore -q -- "$base" \
+            || [ -n "$(project_git "$parent" ls-files -- "$base" | head -1)" ]; then
+            debug_log "$label: $(tilde "$art") is not ignored by git or holds tracked files — kept"
+            n_kept=$((n_kept + 1))
+            continue
+        fi
+        if [ -n "$ref" ] && { [ "$art" -nt "$ref" ] || [ -n "$(find "$art" -newer "$ref" -print -quit 2>/dev/null)" ]; }; then
+            debug_log "$label: $(tilde "$art") was written in the last $PROJECT_ARTIFACT_AGE_DAYS days — kept"
+            n_recent=$((n_recent + 1))
+            continue
+        fi
+        accepted="${accepted}${parent}"$'\t'"${base}"$'\n'
+    done <<< "$(printf '%s' "$found" | sort -u)"
+    [ -n "$ref" ] && rm -f "$ref"
+
+    [ "$n_recent" -gt 0 ] && add_skip "$label: $(plural "$n_recent" folder) kept (written in the last $PROJECT_ARTIFACT_AGE_DAYS days)"
+    [ "$n_kept" -gt 0 ] && add_skip "$label: $(plural "$n_kept" folder) kept (not ignored by git, tracked files inside, or no git project)"
+    [ -n "$accepted" ] || return 0
+
+    # One target per project folder: its direct children with the accepted names.
+    local reason="ignored by git, recreated by the next build"
+    [ "$PROJECT_ARTIFACT_AGE_DAYS" -gt 0 ] && reason="ignored by git and untouched for ${PROJECT_ARTIFACT_AGE_DAYS}+ days, recreated by the next build"
+    local prev="" preds=()
+    while IFS=$'\t' read -r parent base; do
+        if [ "$parent" != "$prev" ]; then
+            [ -n "$prev" ] && add_dir_target "$CAT_PROJECTS" "$label" "$prev" "$reason" -type d \( "${preds[@]}" \)
+            prev="$parent"
+            preds=()
+        fi
+        [ -n "$parent" ] || continue
+        [ "${#preds[@]}" -gt 0 ] && preds+=(-o)
+        preds+=(-name "$base")
+    done <<< "$(printf '%s' "$accepted" | sort)"$'\n'
+    [ -n "$prev" ] && [ "${#preds[@]}" -gt 0 ] && add_dir_target "$CAT_PROJECTS" "$label" "$prev" "$reason" -type d \( "${preds[@]}" \)
+    return 0
 }
 
 ELECTRON_CACHE_DIRS=("Cache" "Code Cache" "GPUCache" "CachedData" "DawnCache" "DawnGraphiteCache" "DawnWebGPUCache")
@@ -577,8 +1071,13 @@ collect_docker() {
         add_skip "Docker: daemon is not running"
         return 0
     fi
-    add_cmd_target "$CAT_DOCKER" "Unused images, containers, build cache" docker_prune \
-        "not used by any container; pulled/built again when needed. Named volumes are kept"
+    local reason="not used by any container; pulled/built again when needed."
+    if docker_has_safe_volumes; then
+        reason="$reason Named volumes are kept"
+    else
+        reason="$reason Preserving all volumes (Docker < 23)"
+    fi
+    add_cmd_target "$CAT_DOCKER" "Unused images, containers, build cache" docker_prune "$reason"
 }
 
 collect_package_managers() {
@@ -599,13 +1098,21 @@ collect_package_managers() {
     add_cmd_target "$CAT_DEV" "pip cache" pip_cache "$dl"
     add_cmd_target "$CAT_DEV" "uv cache (unused entries)" uv_prune "$dl"
     add_dir_target "$CAT_DEV" "Cargo registry cache" "$HOME/.cargo/registry/cache" "downloaded crates, fetched again when needed"
+    add_dir_target "$CAT_DEV" "XDG caches (~/.cache)" "$HOME/.cache" "tool caches (pip, pre-commit, playwright…), rebuilt on demand"
+    add_dir_target "$CAT_DEV" "Gradle caches" "$HOME/.gradle/caches" "compiled dependencies, rebuilt on the next build"
+    add_dir_target "$CAT_DEV" "Rust toolchain downloads" "$HOME/.rustup/downloads" "archives of toolchains that are already installed"
+    add_dir_target "$CAT_DEV" "Rust toolchain temp files" "$HOME/.rustup/tmp" "leftover extraction temp files"
+    add_dir_target "$CAT_DEV" "Yarn Berry cache" "$HOME/.yarn/berry/cache" "download cache, fetched again when needed"
 
     add_dir_target "$CAT_DEV" "Xcode DerivedData" "$HOME/Library/Developer/Xcode/DerivedData" "build products, rebuilt by Xcode"
+    add_dir_target "$CAT_DEV" "Xcode SwiftUI previews" "$HOME/Library/Developer/Xcode/UserData/Previews" "preview builds, regenerated on demand"
     add_dir_target "$CAT_DEV" "Simulator caches" "$HOME/Library/Developer/CoreSimulator/Caches" "rebuilt by the simulator"
     local platform
     for platform in iOS watchOS tvOS; do
         add_dir_target "$CAT_DEV" "Xcode device support files" "$HOME/Library/Developer/Xcode/$platform DeviceSupport" \
             "debug symbols, copied again when a device connects"
+        add_dir_target "$CAT_DEV" "Xcode device logs" "$HOME/Library/Developer/Xcode/$platform Device Logs" \
+            "device console logs from earlier debugging sessions"
     done
     add_dir_target "$CAT_DEV" "Old iPhone/iPad firmware" "$HOME/Library/iTunes/iPhone Software Updates" ".ipsw files, downloaded again when needed"
     add_dir_target "$CAT_DEV" "Old iPhone/iPad firmware" "$HOME/Library/iTunes/iPad Software Updates" ".ipsw files, downloaded again when needed"
@@ -715,11 +1222,13 @@ collect_plan() {
         echo "# Lines: T=folder target, I=item (mtime, path) of the preceding target, C=cleanup command id"
     } >> "$PLAN_FILE"
 
+    start_estimates
+
     local skip_library_caches=false
     [ "$CLEAN_SYSTEM_CACHES" = true ] && skip_library_caches=true
 
     local name flag
-    for name in DOCKER PACKAGE_MANAGERS APP_CACHES BROWSER_CACHES; do
+    for name in DOCKER PACKAGE_MANAGERS PROJECT_ARTIFACTS APP_CACHES BROWSER_CACHES; do
         flag="CLEAN_$name"
         [ "${!flag}" = true ] || add_skip "$(printf '%s' "$name" | tr '_' ' ' | tr '[:upper:]' '[:lower:]'): disabled in cleaner.conf ($flag=false)"
     done
@@ -730,10 +1239,12 @@ collect_plan() {
 
     [ "$CLEAN_DOCKER" = true ] && collect_docker
     [ "$CLEAN_PACKAGE_MANAGERS" = true ] && collect_package_managers
+    [ "$CLEAN_PROJECT_ARTIFACTS" = true ] && collect_project_artifacts
     [ "$CLEAN_APP_CACHES" = true ] && collect_app_caches "$skip_library_caches"
     [ "$CLEAN_BROWSER_CACHES" = true ] && collect_browser_caches "$skip_library_caches"
     collect_system
     report_flush_category
+    stop_estimates
     return 0
 }
 
@@ -749,6 +1260,24 @@ print_scan_summary() {
     log "   Estimates: files in use or protected by macOS are only found while cleaning."
 }
 
+# Local APFS snapshots keep freed blocks allocated; the user has to purge them with sudo.
+report_local_snapshots() {
+    fc_has_cmd tmutil || return 0
+    local snap_out snap_count snap_date
+    snap_out=$(fc_run_timeout 10 tmutil listlocalsnapshots / 2>/dev/null || true)
+    snap_count=$(printf '%s\n' "$snap_out" | grep -c "com.apple.TimeMachine" || true)
+    [ "$snap_count" -gt 0 ] || return 0
+
+    # `tmutil deletelocalsnapshots` takes a snapshot date, not a mount point.
+    snap_date=$(printf '%s\n' "$snap_out" | sed -n 's/.*com\.apple\.TimeMachine\.\([0-9-]*\)\.local.*/\1/p' | head -1)
+    log ""
+    log "💡 Note: $snap_count local Time Machine APFS snapshot(s) detected — freed space may stay"
+    log "   inside them until they are purged."
+    log "   One: sudo tmutil deletelocalsnapshots ${snap_date:-<date>}"
+    log "   All: sudo tmutil thinlocalsnapshots / 999999999999 4"
+    return 0
+}
+
 # ============================================================================
 # EXECUTOR — applies a plan
 # ============================================================================
@@ -759,6 +1288,33 @@ A_REMOVED=0
 A_CHANGED=0
 A_LOCKED=0
 A_ERR=""
+A_KEPT_KB=0
+A_REMOVED_KB=0
+HOT_REF=""
+
+# Reference file whose mtime is "now - RECENT_WRITE_GUARD_MIN"; created once per apply run.
+hot_reference_ready() {
+    [ "${RECENT_WRITE_GUARD_MIN:-0}" -gt 0 ] 2>/dev/null || return 1
+    if [ -n "$HOT_REF" ] && [ -e "$HOT_REF" ]; then
+        return 0
+    fi
+    HOT_REF=""
+    local stamp
+    stamp=$(date -r $(( $(date +%s) - RECENT_WRITE_GUARD_MIN * 60 )) '+%Y%m%d%H%M.%S' 2>/dev/null) || return 1
+    HOT_REF=$(mktemp "$FC_STATE_DIR/hotref.XXXXXX" 2>/dev/null) || { HOT_REF=""; return 1; }
+    if ! touch -t "$stamp" "$HOT_REF" 2>/dev/null; then
+        rm -f "$HOT_REF"; HOT_REF=""; return 1
+    fi
+    return 0
+}
+
+# Direct children of <dir> that contain anything written after <ref>.
+hot_children() {
+    local dir="$1" ref="$2"
+    find "$dir" -mindepth 2 -newer "$ref" -print 2>/dev/null \
+        | awk -v d="$dir/" 'index($0, d) == 1 { p = substr($0, length(d) + 1); sub(/\/.*/, "", p); print d p }' \
+        | sort -u
+}
 
 apply_flush() {
     [ -z "$A_LABEL" ] && return 0
@@ -768,10 +1324,10 @@ apply_flush() {
         log_warn "$A_LABEL: removed $A_REMOVED, $A_LOCKED locked or protected by macOS"
     elif [ "$A_REMOVED" -gt 0 ]; then
         local extra=""
-        [ "$A_CHANGED" -gt 0 ] && extra=", $A_CHANGED changed since the scan — kept"
+        [ "$A_CHANGED" -gt 0 ] && extra=", $A_CHANGED changed or in use — kept"
         log_ok "$A_LABEL: removed $(plural "$A_REMOVED" item)$extra"
     elif [ "$A_CHANGED" -gt 0 ]; then
-        log_warn "$A_LABEL: $A_CHANGED changed since the scan — kept"
+        log_warn "$A_LABEL: $A_CHANGED changed or in use since the scan — kept"
     else
         debug_log "$A_LABEL: nothing left to clean"
     fi
@@ -798,8 +1354,8 @@ count_existing() {
 }
 
 apply_dir_target() {
-    local plan="$1" id="$2" dir="$4"
-    apply_begin "$3" "$5"
+    local id="$1" category="$2" label="$3" dir="$4" planned="$5"
+    apply_begin "$category" "$label"
 
     if [ "$VALIDATE_PATHS" = true ] && ! validate_path "$dir"; then
         A_ERR="path refused by safety checks ($dir)"
@@ -809,14 +1365,18 @@ apply_dir_target() {
         debug_log "$A_LABEL: $(tilde "$dir") no longer exists"
         return
     fi
-    if [ "$(realpath "$dir" 2>/dev/null)" != "$dir" ]; then
+    local real
+    real=$(normalize_path "$dir" 2>/dev/null || printf '%s' "$dir")
+    if [ "$real" != "$dir" ]; then
         A_ERR="$(tilde "$dir") now resolves elsewhere — skipped"
         return
     fi
 
-    local planned current unchanged n_outside n_present n_unchanged left
-    planned=$(awk -F'\t' -v id="$id" '$1 == "I" && $2 == id {print $3 "\t" $4}' "$plan")
+    # The plan may predate the current cleaner.conf: honor exclusions here too.
+    planned=$(printf '%s\n' "$planned" | filter_excluded)
     [ -z "$planned" ] && return
+
+    local current unchanged n_outside n_present n_unchanged left hot kept_here
     current=$(printf '%s\n' "$planned" | cut -f2- | tr '\n' '\0' | xargs -0 stat -f '%m%t%N' 2>/dev/null)
     # Only direct children of the folder whose mtime still matches the plan.
     unchanged=$(awk -F'\t' -v d="$dir/" '
@@ -829,22 +1389,56 @@ apply_dir_target() {
     if [ "$n_outside" -gt 0 ]; then
         A_ERR="$n_outside planned entries are outside $(tilde "$dir") — refused"
     fi
-    n_present=$(printf '%s' "$current" | grep -c . || true)
+    n_present=$(printf '%s\n' "$current" | awk -F'\t' -v d="$dir/" \
+        'NF >= 2 && index($2, d) == 1 && substr($2, length(d) + 1) !~ /\//' | grep -c . || true)
     n_unchanged=$(printf '%s' "$unchanged" | grep -c . || true)
-    A_CHANGED=$((A_CHANGED + n_present - n_unchanged - n_outside))
-    [ "$A_CHANGED" -lt 0 ] && A_CHANGED=0
+    A_CHANGED=$((A_CHANGED + n_present - n_unchanged))
+
+    # A child folder whose mtime did not move can still be in use: writing into an existing
+    # file inside it leaves the folder's own mtime untouched. Keep recently written folders.
+    if [ "$n_unchanged" -gt 0 ] && hot_reference_ready; then
+        hot=$(hot_children "$dir" "$HOT_REF")
+        if [ -n "$hot" ]; then
+            local n_hot
+            n_hot=$(printf '%s\n' "$hot" | grep -c . || true)
+            unchanged=$(printf '%s\n' "$unchanged" | grep -vxF -f <(printf '%s\n' "$hot") || true)
+            A_CHANGED=$((A_CHANGED + n_hot))
+            n_unchanged=$(printf '%s' "$unchanged" | grep -c . || true)
+        fi
+    fi
     [ "$n_unchanged" -eq 0 ] && return
+
+    # A plan made with --plan carries sizes; a plain run does not, so measure what is about
+    # to be removed (metadata only, same paths rm walks next).
+    local removed_kb=0
+    if [ "${APPLY_PLAN_KB:-0}" -le 0 ] && [ "$n_unchanged" -gt 0 ]; then
+        removed_kb=$(printf '%s\n' "$unchanged" | tr '\n' '\0' | du_total_kb)
+    fi
 
     # xargs keeps huge lists (e.g. Telegram media) below ARG_MAX
     printf '%s\n' "$unchanged" | tr '\n' '\0' | xargs -0 rm -rf 2>/dev/null
     left=$(count_existing "$unchanged")
     A_REMOVED=$((A_REMOVED + n_unchanged - left))
     A_LOCKED=$((A_LOCKED + left))
+
+    # Size of everything that survived (changed, in use, outside or locked) for an honest summary.
+    kept_here=$(( n_present - n_unchanged + left + n_outside ))
+    if [ "$kept_here" -gt 0 ] && [ "${APPLY_PLAN_KB:-0}" -gt 0 ]; then
+        A_KEPT_KB=$(( A_KEPT_KB + $(printf '%s\n' "$planned" | cut -f2- | tr '\n' '\0' | du_total_kb) ))
+    fi
+    if [ "$removed_kb" -gt 0 ]; then
+        # Anything macOS refused to delete is still there; do not count it as freed.
+        if [ "$left" -gt 0 ]; then
+            removed_kb=$(( removed_kb - $(printf '%s\n' "$unchanged" | tr '\n' '\0' | du_total_kb) ))
+            [ "$removed_kb" -lt 0 ] && removed_kb=0
+        fi
+        A_REMOVED_KB=$((A_REMOVED_KB + removed_kb))
+    fi
 }
 
 apply_cmd_target() {
-    local cmd_id="$4"
-    apply_begin "$3" "$5"
+    local category="$1" cmd_id="$2" label="$3"
+    apply_begin "$category" "$label"
 
     case "$cmd_id" in
         docker_prune|npm_cache|yarn_cache|pnpm_prune|bun_cache|brew_cleanup|pip_cache|uv_prune|simctl_unavailable) ;;
@@ -868,7 +1462,9 @@ apply_cmd_target() {
     out=$(run_cmd_id "$cmd_id" 2>&1)
     rc=$?
     if [ "$rc" -eq 0 ]; then
-        log_ok "$A_LABEL: done"
+        local note
+        note=$(printf '%s\n' "$out" | sed -n 's/^NOTE: //p' | tail -1)
+        log_ok "$A_LABEL: done${note:+ — $note}"
         A_LABEL=""
     else
         A_ERR="failed (exit $rc): $(printf '%s' "$out" | grep . | tail -1)"
@@ -907,16 +1503,61 @@ check_plan_file() {
     return 0
 }
 
+APPLY_PLAN_KB=0
+
 apply_plan() {
     local plan="$1"
-    local kind id category label f5 rest
-    while IFS=$'\t' read -r kind id category label f5 rest <&3; do
+    local kind id f3 f4 f5 f6 rest
+    local p_id="" p_dir="" p_cat="" p_label="" p_items=""
+    local orphans=0
+    APPLY_PLAN_KB=0
+    A_KEPT_KB=0
+    A_REMOVED_KB=0
+
+    # One pass over the plan: items are buffered for the target they belong to, so no
+    # target has to re-read (and re-scan) the whole plan file.
+    flush_dir_target() {
+        [ -n "$p_id" ] || return 0
+        apply_dir_target "$p_id" "$p_cat" "$p_label" "$p_dir" "$p_items"
+        p_id=""; p_dir=""; p_cat=""; p_label=""; p_items=""
+        return 0
+    }
+
+    while IFS=$'\t' read -r kind id f3 f4 f5 f6 rest <&3; do
         case "$kind" in
-            T) apply_dir_target "$plan" "$id" "$category" "$f5" "$label" ;;
-            C) apply_cmd_target "$plan" "$id" "$category" "$f5" "$label" ;;
+            T)
+                flush_dir_target
+                p_id="$id"; p_cat="$f3"; p_label="$f4"; p_dir="$f5"; p_items=""
+                # f6 in T lines is size_kb
+                if [[ "$f6" =~ ^[0-9]+$ ]] && [ "$f6" -gt 0 ]; then
+                    APPLY_PLAN_KB=$((APPLY_PLAN_KB + f6))
+                fi
+                ;;
+            I)
+                if [ -n "$p_id" ] && [ "$id" = "$p_id" ]; then
+                    p_items="${p_items}${f3}"$'\t'"${f4}"$'\n'
+                else
+                    # An item that belongs to no target is either a corrupted or a crafted plan.
+                    orphans=$((orphans + 1))
+                    [ "$VERBOSE_MODE" = true ] && log "⚠️  Ignored plan item for unknown target (id '$id'): $f4"
+                fi
+                ;;
+            C)
+                flush_dir_target
+                apply_cmd_target "$f3" "$f5" "$f4"
+                # f6 in C lines is kb (-1 or size)
+                if [[ "$f6" =~ ^[0-9]+$ ]] && [ "$f6" -gt 0 ]; then
+                    APPLY_PLAN_KB=$((APPLY_PLAN_KB + f6))
+                fi
+                ;;
         esac
-    done 3< <(grep -E $'^(T|C)\t' "$plan")
+    done 3< "$plan"
+    flush_dir_target
     apply_flush
+    [ "$orphans" -gt 0 ] && log_warn "Ignored $orphans plan item line(s) that belong to no target"
+    [ -n "$HOT_REF" ] && rm -f "$HOT_REF" 2>/dev/null
+    HOT_REF=""
+    return 0
 }
 
 rotate_logs() {
@@ -937,29 +1578,44 @@ rotate_logs() {
 # ============================================================================
 
 finish_clean() {
-    local before="$1" after diff runtime msg
+    local before="$1" after diff runtime msg actual
     after=$(fc_disk_free_mb)
     diff=$(( ${after:-0} - before ))
     [ "$diff" -lt 0 ] && diff=0
     runtime=$(( $(date +%s) - START_SEC ))
+    actual=$(( APPLY_PLAN_KB - A_KEPT_KB ))
+    [ "$actual" -lt 0 ] && actual=0
 
     log ""
     log "$LOG_SEP"
     log "📊 SUMMARY:"
-    log "✅ Freed: $diff MB"
+    if [ "$APPLY_PLAN_KB" -gt 0 ]; then
+        log "✅ Removed (plan estimate): ~$(fmt_kb "$actual")"
+        [ "$A_KEPT_KB" -gt 0 ] && log "ℹ️  Kept (changed, in use or locked): ~$(fmt_kb "$A_KEPT_KB")"
+        log "ℹ️  APFS free space delta (df):   +${diff} MB (may differ due to APFS snapshots/purgeable space)"
+    elif [ "$A_REMOVED_KB" -gt 0 ]; then
+        log "✅ Removed: ~$(fmt_kb "$A_REMOVED_KB")"
+        log "ℹ️  APFS free space delta (df):   +${diff} MB (may differ due to APFS snapshots/purgeable space)"
+    else
+        log "✅ Freed: ${diff} MB (via df)"
+    fi
     log "🧾 Cleaned: $CLEANED_COUNT | Partial: $WARN_COUNT | Failed: $FAIL_COUNT"
     log "⏱️  Runtime: $runtime seconds"
     log "=== COMPLETED [$(date "+%H:%M:%S")] ==="
     log "$LOG_SEP"
 
     if [ "$SHOW_NOTIFICATION" = true ]; then
-        if [ "$diff" -gt 0 ]; then
+        if [ "$APPLY_PLAN_KB" -gt 0 ]; then
+            msg="Reclaimed ~$(fmt_kb "$actual") in $runtime seconds"
+        elif [ "$A_REMOVED_KB" -gt 0 ]; then
+            msg="Freed ~$(fmt_kb "$A_REMOVED_KB") in $runtime seconds"
+        elif [ "$diff" -gt 0 ]; then
             msg="Freed $diff MB in $runtime seconds"
         else
             msg="System already clean! (Took $runtime seconds)"
         fi
         [ "$FAIL_COUNT" -gt 0 ] && msg="$msg, $FAIL_COUNT failed (see log)"
-        fc_notify "fuck cleanmymac" "$msg" "Cleanup completed"
+        fc_notify "fuck cleanmymac" "$msg" "Cleanup completed" "$LOG_FILE"
     fi
 }
 
@@ -971,8 +1627,12 @@ main() {
     [ -n "$CLI_NOTIFY" ] && SHOW_NOTIFICATION="$CLI_NOTIFY"
     [[ "$TEMP_FILE_AGE_DAYS" =~ ^[0-9]+$ ]] || TEMP_FILE_AGE_DAYS=2
     [[ "$LOG_RETENTION_DAYS" =~ ^[0-9]+$ ]] || LOG_RETENTION_DAYS=90
+    [[ "$RECENT_WRITE_GUARD_MIN" =~ ^[0-9]+$ ]] || RECENT_WRITE_GUARD_MIN=15
+    [[ "$PROJECT_ARTIFACT_AGE_DAYS" =~ ^[0-9]+$ ]] || PROJECT_ARTIFACT_AGE_DAYS=7
+    [[ "$PROJECT_SCAN_DEPTH" =~ ^[1-9][0-9]*$ ]] || PROJECT_SCAN_DEPTH=6
 
     fc_acquire_lock cleaner || exit 0
+    build_excludes
     init_logging
 
     log "$LOG_SEP"
@@ -995,6 +1655,7 @@ main() {
             rm -f "$tmp_plan"
             print_scan_summary
             log "   To review exactly what will go: cleaner.sh --plan"
+            report_local_snapshots
             ;;
         plan)
             COLLECT_SIZES=true

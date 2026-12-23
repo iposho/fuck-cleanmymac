@@ -17,7 +17,9 @@ While the keyboard is locked the line starts with `⌨️🔒` (plus a countdown
 | 🩺 **Health Report** | Runs `health.sh` (SSD, battery, memory, security) |
 | 💽 **Disk Utility** | Opens Disk Utility |
 | ⌨️ **Keyboard Cleaning Mode** | See below |
-| ⚔️ **Top CPU** / 🧠 **Top Memory** | Heaviest processes. Click one of yours to quit it (SIGTERM, SIGKILL after 1.5 s). System processes are shown in grey and cannot be killed from here |
+| ⚠️ **Not responding** | Shown at the top only when one of your apps hangs (the window server reports it as not responding, or it is suspended). One click force quits it (SIGKILL). The menu bar title gets a ⚠️ meanwhile. |
+| 🔥 **Heavy right now** | Shown at the top only when one of your processes uses over 150% CPU or a fifth of the RAM (at least 4 GB). One click quits it (asked to quit, killed after 1.5 s). |
+| ⚔️ **Top CPU** / 🧠 **Top Memory** | Heaviest processes. Names say what the process is: the app a helper belongs to, the script and project an interpreter runs (`next dev (kuzyak.in) · node`), what a system daemon does (`Spotlight indexing · mds_stores`). Click one of yours to quit it (SIGTERM, SIGKILL after 1.5 s); the click is ignored if that PID has become another process. System processes are shown in grey and cannot be killed from here |
 | 🛠 **System Tools** | Activity Monitor, Storage settings |
 | 🧩 **Update fuck-cleanmymac** | Updates the toolkit itself (`install.sh --skip-deps --skip-cron --skip-swiftbar`) |
 | 🩹 **Check Setup (doctor)** | Runs `doctor.sh --online`: dependencies, installation, config, permissions, plugin, schedule |

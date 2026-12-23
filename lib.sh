@@ -71,11 +71,41 @@ fc_escape_applescript() {
     printf '%s' "$value"
 }
 
+# Percent-encode every byte: valid in any URL component and independent of the locale.
+fc_urlencode() {
+    printf '%s' "$1" | od -An -v -tx1 | tr -d ' \n' | sed 's/../%&/g'
+}
+
+# Name SwiftBar knows our menu bar plugin by: the file name up to the first dot.
+FC_SWIFTBAR_PLUGIN="system-monitor"
+
+# Post the notification through SwiftBar when our plugin is loaded there. A notification
+# sent by osascript belongs to Script Editor, so clicking it opens Script Editor; one sent
+# by SwiftBar opens <open_path> (the report) instead, or nothing when there is none.
+fc_swiftbar_notify() {
+    local title="$1" message="$2" subtitle="$3" open_path="$4" dir url
+    fc_has_cmd open && fc_has_cmd od || return 1
+    pgrep -xq SwiftBar 2>/dev/null || return 1
+    dir="${SWIFTBAR_PLUGIN_DIR:-$(defaults read com.ameba.SwiftBar PluginDirectory 2>/dev/null || true)}"
+    [ -n "$dir" ] || return 1
+    compgen -G "$dir/$FC_SWIFTBAR_PLUGIN.*" >/dev/null 2>&1 || return 1
+
+    url="swiftbar://notify?plugin=$FC_SWIFTBAR_PLUGIN&title=$(fc_urlencode "$title")&body=$(fc_urlencode "$message")"
+    [ -n "$subtitle" ] && url="$url&subtitle=$(fc_urlencode "$subtitle")"
+    if [ -n "$open_path" ] && [ -e "$open_path" ]; then
+        url="$url&bash=/usr/bin/open&param1=$(fc_urlencode "$open_path")&terminal=false"
+    fi
+    open -g "$url" >/dev/null 2>&1
+}
+
+# fc_notify <title> <message> [subtitle] [file to open when the notification is clicked]
 fc_notify() {
     local title="${1:-Notification}"
     local message="${2:-}"
     local subtitle="${3:-}"
+    local open_path="${4:-}"
 
+    fc_swiftbar_notify "$title" "$message" "$subtitle" "$open_path" && return 0
     fc_has_cmd osascript || return 0
 
     local script
@@ -170,12 +200,14 @@ fc_run_timeout() {
 
     "$@" &
     local pid=$!
-    local ticks=0
-    local max_ticks=$((secs * 10))
-    # Poll every 100 ms so fast commands do not pay a full-second penalty.
-    while kill -0 "$pid" 2>/dev/null && [ "$ticks" -lt "$max_ticks" ]; do
-        sleep 0.1
-        ticks=$((ticks + 1))
+    # Poll fast at first (short commands keep their low latency), then back off to 0.5 s so a
+    # long command (brew, simctl) does not spawn a sleep process every 100 ms.
+    local waited=0 step=1
+    local limit=$((secs * 10))   # deciseconds
+    while kill -0 "$pid" 2>/dev/null && [ "$waited" -lt "$limit" ]; do
+        if [ "$step" -eq 1 ]; then sleep 0.1; else sleep 0.5; fi
+        waited=$((waited + step))
+        [ "$waited" -ge 10 ] && step=5
     done
 
     if kill -0 "$pid" 2>/dev/null; then
