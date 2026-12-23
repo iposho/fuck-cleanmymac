@@ -127,14 +127,19 @@ if [ -d "$INSTALL_DIR/.git" ]; then
             "git -C $(tilde "$INSTALL_DIR") stash   or   reset --hard origin/main"
     fi
     if [ "$ONLINE" = true ]; then
-        fc_run_timeout 20 git -C "$INSTALL_DIR" fetch --quiet origin main >/dev/null 2>&1 \
-            || warn "Could not reach GitHub to check for updates"
+        FETCH_OK=true
+        fc_run_timeout 20 git -C "$INSTALL_DIR" fetch --quiet origin main >/dev/null 2>&1 || {
+            FETCH_OK=false
+            warn "Could not reach GitHub to check for updates"
+        }
     fi
     if git -C "$INSTALL_DIR" rev-parse --verify --quiet origin/main >/dev/null; then
         BEHIND=$(git -C "$INSTALL_DIR" rev-list --count HEAD..origin/main 2>/dev/null || echo 0)
         AHEAD=$(git -C "$INSTALL_DIR" rev-list --count origin/main..HEAD 2>/dev/null || echo 0)
         when="checked just now"
-        if [ "$ONLINE" != true ]; then
+        if [ "$ONLINE" = true ] && [ "${FETCH_OK:-true}" != true ]; then
+            when="GitHub unreachable, as of the last successful fetch"
+        elif [ "$ONLINE" != true ]; then
             fetch_head="$INSTALL_DIR/.git/FETCH_HEAD"
             when="as of the last fetch"
             [ -f "$fetch_head" ] && when="as of the last fetch, $(age_text "$(mtime_age "$fetch_head")") ago; --online re-checks"

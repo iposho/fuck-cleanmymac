@@ -360,6 +360,33 @@ check "PID 1 is never signalled" test "$rc" -ne 0
 sleep 0.3
 check "quit works when the name matches" bash -c '! kill -0 "$1" 2>/dev/null' _ "$VICTIM"
 
+# --- shared helpers: lock and timeout ------------------------------------------
+section "lib: lock and timeout"
+LOCKS="$HOME/.cache/fuck-cleanmymac"
+lock_try() { bash -c 'source "$1/lib.sh"; fc_acquire_lock probe; echo "rc=$?"' _ "$INSTALL_DIR" 2>&1; }
+rm -rf "$LOCKS/probe.lock"; mkdir -p "$LOCKS/probe.lock"
+check "a lock that is being created is respected" contains "$(lock_try)" "rc=1"
+touch -t "$OLD_STAMP" "$LOCKS/probe.lock"
+check "a stale lock without a PID is reclaimed" contains "$(lock_try)" "rc=0"
+mkdir -p "$LOCKS/probe.lock"; echo 999999 > "$LOCKS/probe.lock/pid"
+check "a lock of a dead PID is reclaimed" contains "$(lock_try)" "rc=0"
+mkdir -p "$LOCKS/probe.lock"; echo $$ > "$LOCKS/probe.lock/pid"
+check "a lock of a live PID is respected" contains "$(lock_try)" "rc=1"
+rm -rf "$LOCKS/probe.lock"
+chmod 555 "$LOCKS"
+out=$(lock_try)
+chmod 755 "$LOCKS"
+check "an unwritable state folder is an error, not 'already running'" contains "$out" "rc=2"
+# Fallback timeout (no timeout(1) on PATH): the grandchild must die too, or a caller reading
+# the output would wait for it.
+mkdir -p "$SANDBOX/nobin"
+for tool in bash sleep pgrep kill date stat cat mkdir rm; do ln -sf "$(command -v $tool)" "$SANDBOX/nobin/$tool"; done
+t0=$(date +%s)
+out=$(PATH="$SANDBOX/nobin" bash -c 'source "$1/lib.sh"; fc_run_timeout 1 bash -c "sleep 20 & wait"; echo "rc=$?"' _ "$INSTALL_DIR" 2>&1)
+t1=$(date +%s)
+check "fallback timeout returns 124" contains "$out" "rc=124"
+check "fallback timeout does not wait for grandchildren" test $((t1 - t0)) -lt 8
+
 # --- notifications: SwiftBar owns them, so a click opens the report -----------
 section "notifications"
 echo report > "$HOME/report.log"
@@ -508,6 +535,7 @@ check "our symlinks removed" test ! -e "$HOME/.scripts/cleaner.sh" -a ! -e "$HOM
 check "unrelated files kept" test -f "$HOME/.scripts/mine.sh"
 check "our cron job removed, others kept" bash -c '! grep -q cleaner.sh "$HOME/crontab" && grep -q /usr/bin/true "$HOME/crontab"'
 check "cron lines written with ~ or \$HOME are removed too" bash -c '! grep -q "health.sh\|update.sh" "$HOME/crontab"'
+check "PATH line removed from .zshrc" bash -c '! grep -q "fuck-cleanmymac\|\.scripts" "$HOME/.zshrc"'
 check "plugin symlink removed" test ! -e "$PLUGINS/system-monitor.5s.py"
 check "other plugins untouched" test -f "$PLUGINS/other.1m.sh"
 

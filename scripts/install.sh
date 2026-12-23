@@ -243,6 +243,11 @@ add_to_path() {
     local shell_configs=("$HOME/.zshrc" "$HOME/.bashrc" "$HOME/.bash_profile")
     local path_line='export PATH="$HOME/.scripts:$PATH"'
 
+    # A fresh Mac has no shell config at all: zsh is the default shell, so start its file.
+    if [[ ! -f "$HOME/.zshrc" && ! -f "$HOME/.bashrc" && ! -f "$HOME/.bash_profile" ]]; then
+        : > "$HOME/.zshrc"
+    fi
+
     for config in "${shell_configs[@]}"; do
         if [[ -f "$config" ]]; then
             if grep -qF "$BIN_DIR" "$config" 2>/dev/null || grep -qF '$HOME/.scripts' "$config" 2>/dev/null; then
@@ -457,6 +462,21 @@ uninstall() {
         elif [[ -e "$BIN_DIR/${script}.sh" ]]; then
             print_warning "Kept $BIN_DIR/${script}.sh — not a symlink created by the installer"
         fi
+    done
+
+    # Remove the PATH lines the installer added (the marker comment and the export below it)
+    local config tmp
+    for config in "$HOME/.zshrc" "$HOME/.bashrc" "$HOME/.bash_profile"; do
+        [[ -f "$config" ]] && grep -qxF '# fuck-cleanmymac' "$config" || continue
+        tmp=$(mktemp "${TMPDIR:-/tmp}/fcm-rc.XXXXXX") || continue
+        if awk 'marker && $0 == "export PATH=\"$HOME/.scripts:$PATH\"" { marker = 0; next }
+                marker { print "# fuck-cleanmymac"; marker = 0 }
+                $0 == "# fuck-cleanmymac" { marker = 1; next }
+                { print }
+                END { if (marker) print "# fuck-cleanmymac" }' "$config" > "$tmp" && cat "$tmp" > "$config"; then
+            print_info "Removed the PATH line from $config"
+        fi
+        rm -f "$tmp"
     done
 
     # Remove cron jobs that call our scripts (cleaner/update/health)

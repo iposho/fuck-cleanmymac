@@ -1631,7 +1631,7 @@ main() {
     [[ "$PROJECT_ARTIFACT_AGE_DAYS" =~ ^[0-9]+$ ]] || PROJECT_ARTIFACT_AGE_DAYS=7
     [[ "$PROJECT_SCAN_DEPTH" =~ ^[1-9][0-9]*$ ]] || PROJECT_SCAN_DEPTH=6
 
-    fc_acquire_lock cleaner || exit 0
+    fc_acquire_lock cleaner || { [ $? -eq 2 ] && exit 1; exit 0; }
     build_excludes
     init_logging
 

@@ -14,7 +14,8 @@ unset _src _dir
 source "$SCRIPT_DIR/lib.sh"
 fc_setup_path
 
-fc_acquire_lock update || exit 0
+# Another run in progress is fine (exit 0); a lock that cannot be taken at all is an error.
+fc_acquire_lock update || { [ $? -eq 2 ] && exit 1; exit 0; }
 
 LOG_DIR="${LOG_DIR:-$HOME/.scripts/logs}"
 fc_init_run_log "$LOG_DIR/update.log"
@@ -101,6 +102,26 @@ record_result() {
 brew_outdated() {
     fc_capture fc_run_timeout 120 brew outdated -q
     CHECK_OUT=$(non_blank "$CHECK_OUT")
+    # Pinned formulae are listed as outdated but `brew upgrade` skips them on purpose.
+    local pinned
+    pinned=$(fc_run_timeout 30 brew list --pinned 2>/dev/null | grep '[^[:space:]]' || true)
+    if [ "$CHECK_RC" -eq 0 ] && [ -n "$CHECK_OUT" ] && [ -n "$pinned" ]; then
+        CHECK_OUT=$(printf '%s\n' "$CHECK_OUT" | grep -vxF -f <(printf '%s\n' "$pinned") || true)
+    fi
+}
+
+# run_upgrade <minutes> <command...>: output indented. A stuck installer is stopped instead of
+# holding the lock forever (every later run would then quietly exit).
+run_upgrade() {
+    local mins="$1" rc
+    shift
+    # In a terminal the command must stay attached to it: sudo asks for the password there.
+    local FC_TIMEOUT_FOREGROUND=false
+    [ -t 0 ] && FC_TIMEOUT_FOREGROUND=true
+    fc_run_timeout $((mins * 60)) "$@" 2>&1 | indent
+    rc=${PIPESTATUS[0]}
+    [ "$rc" -eq 124 ] && echo "   ⚠️  $1 did not finish in $mins min and was stopped"
+    return "$rc"
 }
 
 if fc_has_cmd brew; then
@@ -120,7 +141,7 @@ if fc_has_cmd brew; then
         echo "   Updates available: $BREW_COUNT"
         print_list "$OUTDATED_BREW"
         echo "   Upgrading..."
-        brew upgrade 2>&1 | indent || true
+        run_upgrade 60 brew upgrade || true
         brew cleanup -s --prune=all >/dev/null 2>&1 || true
         brew_outdated
         verified=false
@@ -153,8 +174,13 @@ if fc_has_cmd mas; then
         MAS_COUNT=$(fc_count_lines "$MAS_OUTDATED")
         echo "   Updates available: $MAS_COUNT"
         print_list "$MAS_OUTDATED"
-        echo "   Upgrading..."
-        mas upgrade 2>&1 | indent || true
+        # mas 2+ installs as root and asks for the password; without a terminal it cannot.
+        if [ "$(id -u)" -ne 0 ] && [ ! -t 0 ] && ! sudo -n true 2>/dev/null; then
+            echo "   ⚠️  App Store updates need your password: run update.sh in a terminal"
+        else
+            echo "   Upgrading..."
+            run_upgrade 60 mas upgrade || true
+        fi
         mas_outdated
         verified=false
         [ "$CHECK_RC" -eq 0 ] && verified=true
@@ -214,7 +240,7 @@ update_npm_globals() {
     echo "   Updating..."
     local cmd=("$npm_bin" update -g)
     [ "$NPM_USE_SUDO" = true ] && [ ! -w "$prefix/lib/node_modules" ] && cmd=(sudo -n "${cmd[@]}")
-    "${cmd[@]}" 2>&1 | grep -v 'npm WARN EBADENGINE' | indent || true
+    run_upgrade 15 "${cmd[@]}" | grep -v 'npm WARN EBADENGINE' || true
 
     npm_outdated "$npm_bin"
     local verified=false
@@ -268,7 +294,7 @@ if fc_has_cmd pnpm; then
             echo "   Updates available: $PNPM_COUNT"
             print_list "$PNPM_OUTDATED"
             echo "   Updating..."
-            if pnpm update -g --latest 2>&1 | indent; then
+            if run_upgrade 15 pnpm update -g --latest; then
                 UPDATES_INSTALLED=$((UPDATES_INSTALLED + PNPM_COUNT))
                 echo "✅ pnpm global packages updated"
             else
@@ -340,5 +366,5 @@ fi
 
 [ "${FC_NO_NOTIFY:-false}" = true ] || fc_notify "fuck cleanmymac" "$MSG" "$SUBTITLE" "$LOG_DIR/update.log"
 
-# Non-zero exit when something could not be checked, so cron/CI can notice.
-[ "$CHECKS_FAILED" -eq 0 ]
+# Non-zero exit when something could not be checked or installed, so cron/CI can notice.
+[ "$CHECKS_FAILED" -eq 0 ] && [ "$UPDATES_FAILED" -eq 0 ]

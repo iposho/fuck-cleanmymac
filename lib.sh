@@ -166,16 +166,33 @@ fc_acquire_lock() {
     local lock_dir="$FC_STATE_DIR/$name.lock"
     local other_pid
 
-    mkdir -p "$FC_STATE_DIR"
+    # Returns 1 when another run holds the lock, 2 when the lock cannot be taken at all.
+    if ! mkdir -p "$FC_STATE_DIR" 2>/dev/null || [ ! -w "$FC_STATE_DIR" ]; then
+        echo "❌ Cannot write to $FC_STATE_DIR (wrong owner or permissions?) — $name cannot run" >&2
+        return 2
+    fi
     if ! mkdir "$lock_dir" 2>/dev/null; then
         other_pid=$(cat "$lock_dir/pid" 2>/dev/null || true)
         if [[ "$other_pid" =~ ^[0-9]+$ ]] && kill -0 "$other_pid" 2>/dev/null; then
             echo "⚠️  $name is already running (PID $other_pid). Exiting."
             return 1
         fi
-        # Stale lock from a crashed run
-        rm -rf "$lock_dir"
-        mkdir "$lock_dir" 2>/dev/null || return 1
+        # No PID yet and created a moment ago: another run is between mkdir and its PID write.
+        local lock_mtime
+        lock_mtime=$(stat -f %m "$lock_dir" 2>/dev/null || echo 0)
+        if [ -z "$other_pid" ] && [ $(( $(date +%s) - lock_mtime )) -lt 5 ]; then
+            echo "⚠️  $name is just starting in another process. Exiting."
+            return 1
+        fi
+        # Stale lock from a crashed run. Moving it aside is atomic, so of two runs that
+        # reclaim it at once only one gets past the mkdir below.
+        local stale="$lock_dir.stale.$$"
+        mv "$lock_dir" "$stale" 2>/dev/null || true
+        rm -rf "$stale"
+        if ! mkdir "$lock_dir" 2>/dev/null; then
+            echo "⚠️  $name is already running. Exiting."
+            return 1
+        fi
     fi
     echo "$$" > "$lock_dir/pid"
     FC_LOCK_DIR="$lock_dir"
@@ -185,16 +202,27 @@ fc_acquire_lock() {
 
 # Run a command with a soft timeout (seconds). Returns 124 on timeout.
 # Prefer GNU/coreutils timeout when available; otherwise poll+kill.
+# PIDs of a process and all its descendants, children first.
+fc_tree_pids() {
+    local pid="$1" child
+    for child in $(pgrep -P "$pid" 2>/dev/null); do
+        fc_tree_pids "$child"
+    done
+    printf '%s\n' "$pid"
+}
+
+# fc_run_timeout <seconds> <command...>: exit code 124 on timeout.
+# FC_TIMEOUT_FOREGROUND=true keeps the command attached to the terminal (password prompts);
+# its descendants are then not signalled by timeout(1).
 fc_run_timeout() {
     local secs="${1:-5}"
     shift
 
-    if fc_has_cmd timeout; then
-        timeout "$secs" "$@"
-        return $?
-    fi
-    if fc_has_cmd gtimeout; then
-        gtimeout "$secs" "$@"
+    local tool="" flags=(-k 5)
+    [ "${FC_TIMEOUT_FOREGROUND:-false}" = true ] && flags+=(--foreground)
+    if fc_has_cmd timeout; then tool=timeout; elif fc_has_cmd gtimeout; then tool=gtimeout; fi
+    if [ -n "$tool" ]; then
+        "$tool" "${flags[@]}" "$secs" "$@"
         return $?
     fi
 
@@ -211,9 +239,15 @@ fc_run_timeout() {
     done
 
     if kill -0 "$pid" 2>/dev/null; then
-        kill -TERM "$pid" 2>/dev/null || true
+        # The whole tree: a grandchild that survives (git under brew) keeps the output pipe
+        # open, and a caller reading it would wait for as long as that grandchild lives.
+        local tree
+        tree=$(fc_tree_pids "$pid")
+        # shellcheck disable=SC2086  # a list of PIDs
+        kill -TERM $tree 2>/dev/null || true
         sleep 0.2
-        kill -KILL "$pid" 2>/dev/null || true
+        # shellcheck disable=SC2086
+        kill -KILL $tree 2>/dev/null || true
         wait "$pid" 2>/dev/null || true
         return 124
     fi
